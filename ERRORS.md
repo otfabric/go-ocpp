@@ -39,6 +39,8 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | The peer closed on purpose, not lost | `errors.As(err, &ce)` with `ce *ocpp.CloseError`, then `ce.Normal()` (1000, 1001) |
 | The HTTP status of a refused connect | `errors.As(err, &he)` with `he *client.HandshakeError`, then `he.StatusCode` |
 | A handler panicked (metrics) | `errors.Is(err, ocpp.ErrHandlerPanic)` |
+| The message authorizer refused | `errors.Is(err, ocpp.ErrNotAuthorized)` |
+| Why the server refused a connection (`OnConnectFailed`) | `errors.Is` with `server.ErrInvalidIdentity`, `server.ErrOriginRefused`, `server.ErrNotAuthenticated`, `server.ErrAlreadyConnected`, `server.ErrStationLimit` ([Refused connections](#refused-connections)) |
 
 ## Sentinels
 
@@ -56,7 +58,9 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | `ErrUnexpectedResponse` | Reported through `Metrics.OnProtocolError` for late, duplicate or unknown responses; never returned by a call |
 | `ErrInvalidMessage` | A request (before sending) or a response (on arrival) does not conform to its schema; wrapped by every `*ValidationError`. A response failing validation is also wrapped in `ErrProtocol`; on OCPP 2.1 it is also answered with a CALLRESULTERROR |
 | `ErrInvalidOption` | A constructor was given an invalid option, for example a rate for `WithIncomingRateLimit` that is negative or not a finite number |
-| `ErrHandlerPanic` | Reported through `Metrics.OnCallHandled` when a handler, or the handler interceptor around it, did not return normally: it is recovered, and the CALL is answered with `InternalError`. Never returned by a call |
+| `ErrHandlerPanic` | Application code did not return normally (a panic, or `runtime.Goexit`): reported through `Metrics.OnCallHandled` for a handler, the handler interceptor around it or the message authorizer (the CALL is answered with `InternalError`); wrapped in `Session.Err` or `Client.Err` when a callback on a connection's reader, writer or pinger called `runtime.Goexit` (the connection is closed with 1011); wrapped in `OnConnectFailed`'s error when the server's `Authenticator` failed (HTTP 500); wrapped with `ErrNotAuthorized` in the error of a `Call` or `Send` whose authorizer failed |
+| `ErrNotAuthorized` | The message authorizer refused a message: returned by `Call` and `Send` for an outgoing one (nothing is sent); in `OnCallHandled`'s error for an incoming CALL (answered with `SecurityError`, or the code of the `*CallError` the authorizer returned); the authorizer's error, or `ErrDecisionEnded`, is wrapped next to it. `Decision.Err` is the authorizer's own error |
+| `ErrDecisionEnded` | A decision point allowed after the event that ends its decision: the connection ended while the message authorizer decided an incoming message, or the station's request ended or `Shutdown` began while the server's `Authenticator` ran (HTTP 503). The decision is refused; its observer gets `DecisionEnded` |
 
 Package `server` adds:
 
@@ -65,6 +69,11 @@ Package `server` adds:
 | `server.ErrReplaced` | `Session.Err` of a session replaced by a new connection of the station. It wraps `ocpp.ErrClosed` |
 | `server.ErrUnauthorized` | What `server.BasicAuth` returns for refused credentials (HTTP 401; logged, not sent) |
 | `server.ErrUnknownStation` | An authenticator's error for an identity it does not know (HTTP 404) |
+| `server.ErrInvalidIdentity` | `OnConnectFailed`: no identity in the URL (HTTP 404), or a 2.x identity that is not an identifierString (HTTP 400) |
+| `server.ErrOriginRefused` | `OnConnectFailed`: a browser Origin of another host (HTTP 403) |
+| `server.ErrNotAuthenticated` | `OnConnectFailed`: the `Authenticator` refused or failed; its error is wrapped next to it |
+| `server.ErrAlreadyConnected` | `OnConnectFailed`: `RejectNew` and the identity is connected (HTTP 409) |
+| `server.ErrStationLimit` | `OnConnectFailed`: `WithMaxStations` reached (HTTP 503) |
 
 ## Other packages
 
@@ -130,9 +139,15 @@ code the connection's version does not define is also replaced with
 `InternalError`.
 
 The same answer is given when the handler interceptor
-(`WithHandlerInterceptor`) around a handler does not return normally: it is
-recovered, logged with its stack, and reported to `Metrics.OnCallHandled`
-as `ErrHandlerPanic`.
+(`WithHandlerInterceptor`) around a handler, or the message authorizer,
+does not return normally: it is recovered, logged with its stack, and
+reported to `Metrics.OnCallHandled` as `ErrHandlerPanic`.
+
+A CALL the message authorizer (`WithMessageAuthorizer`) refuses is
+answered with `SecurityError` and an empty description, or with the code,
+description and details of an `*ocpp.CallError` the authorizer returned
+(when the version defines the code); its handler does not run. A refused
+SEND is dropped.
 
 ## Validation errors
 
@@ -189,18 +204,21 @@ A payload that is validated on its own (`ValidateRequest`,
 The server answers a refused upgrade with an HTTP status; the client's
 `Connect` returns `ocpp.ErrConnectFailed` wrapping a
 `*client.HandshakeError` with the status.
-Every refusal is reported to `Metrics.OnConnectFailed` and logged at Warn.
+Every refusal is reported to `Metrics.OnConnectFailed`, with an error
+that wraps the sentinel in the last column, and logged at Warn (a failed
+authenticator at Error).
 
-| HTTP | Why |
-|---|---|
-| 400 | A 2.x station identity that is not an identifierString of at most 48 characters without ":" |
-| 401 | Authentication failed (`WWW-Authenticate: Basic`), or a `*server.StatusError` with a code outside 400–599 |
-| any 4xx/5xx | A `*server.StatusError` from the authenticator: its code (e.g. 403 for a profile downgrade) |
-| 403 | A browser Origin of another host, not allowed by `WithOriginPatterns` |
-| 404 | No identity in the URL, or `server.ErrUnknownStation` from the authenticator |
-| 409 | The identity is connected and the policy is `RejectNew` |
-| 503 | `WithMaxStations` reached, or the server is shutting down |
-| 101, then close 1008 | No OCPP subprotocol in common: the handshake completes without one and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2); the client's error also wraps `ocpp.ErrUnsupportedVersion` |
+| HTTP | Why | `OnConnectFailed` error wraps |
+|---|---|---|
+| 400 | A 2.x station identity that is not an identifierString of at most 48 characters without ":" | `server.ErrInvalidIdentity` |
+| 401 | Authentication failed (`WWW-Authenticate: Basic`), or a `*server.StatusError` with a code outside 400–599 | `server.ErrNotAuthenticated` |
+| any 4xx/5xx | A `*server.StatusError` from the authenticator: its code (e.g. 403 for a profile downgrade) | `server.ErrNotAuthenticated` |
+| 403 | A browser Origin of another host, not allowed by `WithOriginPatterns` | `server.ErrOriginRefused` |
+| 404 | No identity in the URL; `server.ErrUnknownStation` from the authenticator | `server.ErrInvalidIdentity`; `server.ErrNotAuthenticated` |
+| 409 | The identity is connected and the policy is `RejectNew` | `server.ErrAlreadyConnected` |
+| 500 | The authenticator panicked (after a `runtime.Goexit` the connection is closed instead) | `server.ErrNotAuthenticated`, `ocpp.ErrHandlerPanic` |
+| 503 | `WithMaxStations` reached; the server is shutting down; the authenticator allowed after the station's request ended or `Shutdown` began | `server.ErrStationLimit`; `ocpp.ErrClosed`; `ocpp.ErrDecisionEnded` |
+| 101, then close 1008 | No OCPP subprotocol in common: the handshake completes without one and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2); the client's error also wraps `ocpp.ErrUnsupportedVersion` | `ocpp.ErrUnsupportedVersion` |
 
 ## WebSocket close codes
 
@@ -212,7 +230,7 @@ Every refusal is reported to `Metrics.OnConnectFailed` and logged at Warn.
 | 1007 | A text message that is not valid UTF-8 arrived (RFC 6455 §8.1) | `ocpp.ErrConnectionLost` |
 | 1008 | No subprotocol in common; a session replaced; `WithMaxBadMessages` reached | `ocpp.ErrConnectionLost` |
 | 1009 | A message over `WithMaxMessageSize`, after decompression | `ocpp.ErrConnectionLost` |
-| 1011 | A read error the library cannot attribute | `ocpp.ErrConnectionLost` |
+| 1011 | A read error the library cannot attribute; a callback on the connection's reader, writer or pinger (a frame observer, a metrics method) called `runtime.Goexit` (the closing end's error wraps `ocpp.ErrHandlerPanic`) | `ocpp.ErrConnectionLost` |
 | none (aborted) | No pong within `WithPingInterval`; a write over `WithWriteTimeout` | `ocpp.ErrConnectionLost` |
 
 On the closing side, `Session.Err` and the session handler report

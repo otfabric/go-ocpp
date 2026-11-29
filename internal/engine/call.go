@@ -22,8 +22,12 @@ import (
 // or no response within the timeout) before the writer took it off its queue
 // is not sent at all.
 //
+// The message authorizer, when there is one, is asked after those checks
+// and before the call interceptor; a refused call returns its error
+// (wrapping ocpp.ErrNotAuthorized) and is not sent.
+//
 // Every Call that gets past the checks before the queue (draining, the
-// direction, marshalling req) is reported once to Metrics.OnCallDone, with
+// direction, marshalling req, the authorizer) is reported once to Metrics.OnCallDone, with
 // the error it returns: after the response has been decoded and validated,
 // and also when it ends before it has the slot (ErrBusy, ctx, an endpoint
 // that has ended). The duration is the time since the CALL took the slot,
@@ -44,6 +48,9 @@ func (e *Endpoint) Call(ctx context.Context, action string, req, resp any) error
 		return err
 	}
 	info := ocpp.CallInfo{ConnInfo: e.cfg.Info, Action: action, MessageID: e.cfg.NewMessageID(), Direction: ocpp.Outgoing}
+	if err := e.authorizeOutgoing(ctx, info, false, payload); err != nil {
+		return err
+	}
 	run := func(ctx context.Context) error {
 		start := time.Now()
 		result, sent, err := e.roundTrip(ctx, info, payload)
@@ -119,6 +126,9 @@ func (e *Endpoint) Send(ctx context.Context, action string, req any) (err error)
 		return err
 	}
 	info := ocpp.CallInfo{ConnInfo: e.cfg.Info, Action: action, MessageID: e.cfg.NewMessageID(), Direction: ocpp.Outgoing}
+	if err := e.authorizeOutgoing(ctx, info, true, payload); err != nil {
+		return err
+	}
 	start := time.Now()
 	defer func() { e.cfg.Metrics.OnCallDone(e.cfg.Info, action, time.Since(start), err) }()
 	run := func(ctx context.Context) error {

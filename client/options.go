@@ -49,6 +49,9 @@ type options struct {
 	callInterceptor    ocpp.Interceptor
 	handlerInterceptor ocpp.Interceptor
 	frameObserver      ocpp.FrameObserver
+	authorizer         ocpp.MessageAuthorizer
+	authorizerSet      bool
+	decisionObserver   ocpp.DecisionObserver
 }
 
 // WithVersions sets the OCPP versions the client offers, in order of
@@ -154,8 +157,10 @@ func (r Reconnect) check() error {
 // error that caused it, if any. It is called synchronously and in order,
 // with the client's lock held, on the goroutine that changes the state: the
 // one that calls Connect or Close, or the client's supervisor. It may read
-// State, Version and ID, but must not block, must not call Close, Connect
-// or Call, and must return normally: it is not recovered.
+// State, Version, ID and Err, but must not block and must not call Close,
+// Connect or Call. One that panics is recovered and logged with its stack,
+// and the state change goes on. It must not call runtime.Goexit: the
+// client's lock would stay held.
 func WithStateHandler(f func(state ocpp.State, err error)) Option {
 	return func(o *options) { o.stateHandler = f }
 }
@@ -163,7 +168,8 @@ func WithStateHandler(f func(state ocpp.State, err error)) Option {
 // WithLogger sets the logger. Without it nothing is logged.
 func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
 
-// WithMetrics sets the metrics callbacks.
+// WithMetrics sets the metrics callbacks. A callback that panics is
+// recovered and logged with its stack (ocpp.Metrics).
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
 // WithHandshakeTimeout bounds the dial, TLS and WebSocket handshakes.
@@ -241,7 +247,30 @@ func WithHandlerInterceptor(i ocpp.Interceptor) Option {
 	return func(o *options) { o.handlerInterceptor = i }
 }
 
-// WithFrameObserver sees every frame sent and received.
+// WithFrameObserver sees every frame sent and received. One that panics is
+// recovered and logged (ocpp.FrameObserver).
 func WithFrameObserver(f ocpp.FrameObserver) Option {
 	return func(o *options) { o.frameObserver = f }
+}
+
+// WithMessageAuthorizer sets the decision point for messages: it is asked
+// about every CALL and SEND the CSMS sends, before its handler, and every
+// CALL and SEND the client sends, before it is sent (ocpp.MessageAuthorizer
+// says what it is given, what it holds and how it refuses). A station uses
+// it to refuse, in one place, what its CSMS may not ask of it, and what its
+// own components may not send. The CSMS is the one at the URL the client
+// dialled: with wss:// its certificate was verified by the client's TLS
+// configuration; with ws:// nothing about it is verified. Without it every
+// message goes on as the protocol says. A nil MessageAuthorizer, or a nil
+// MessageAuthorizerFunc, makes New fail.
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option {
+	return func(o *options) { o.authorizer, o.authorizerSet = a, true }
+}
+
+// WithDecisionObserver sets the function that receives every decision of
+// the message authorizer (ocpp.Decision, ocpp.DecisionObserver). It is
+// called synchronously and must return at once; one that panics is
+// recovered and logged.
+func WithDecisionObserver(f ocpp.DecisionObserver) Option {
+	return func(o *options) { o.decisionObserver = f }
 }

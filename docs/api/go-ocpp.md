@@ -63,10 +63,14 @@ var (
 	// ErrInvalidOption is returned by constructors given an invalid option.
 	ErrInvalidOption = errors.New("ocpp: invalid option")
 
-	// ErrHandlerPanic is reported through Metrics.OnCallHandled when a
-	// handler, or the handler interceptor around it, did not return
-	// normally. It is recovered, logged with its stack, and the CALL
-	// answered with InternalError.
+	// ErrHandlerPanic is reported when application code the library calls
+	// did not return normally: it panicked or called runtime.Goexit. For a
+	// handler, the handler interceptor around it, or a MessageAuthorizer
+	// deciding an incoming message, it is reported through
+	// Metrics.OnCallHandled and the CALL is answered with InternalError;
+	// the connection goes on. A refused outgoing message, a refused
+	// connection (server), and a connection closed because a callback ended
+	// its reader or writer goroutine have errors that wrap it too.
 	ErrHandlerPanic = errors.New("ocpp: handler panic")
 )
 ```
@@ -74,10 +78,22 @@ var (
 Sentinel errors shared by the client, the server and the version packages. They are usually wrapped with detail; test for them with errors.Is. ERRORS.md describes when each is returned.
 
 ```go
+var ErrDecisionEnded = errors.New("ocpp: decision returned after the connection ended")
+```
+
+ErrDecisionEnded is the error of a decision that allowed after the event that ends a pending decision: the connection of an incoming CALL or SEND ended while its MessageAuthorizer ran, or, on the server, the station's HTTP request ended or Shutdown began while the Authenticator ran. The operation is refused. Decision.Err wraps it; see MessageAuthorizer.
+
+```go
 var ErrInvalidMessage = errors.New("ocpp: invalid message")
 ```
 
 ErrInvalidMessage is wrapped by every \*ValidationError: a payload that does not conform to the JSON schema of its action.
+
+```go
+var ErrNotAuthorized = errors.New("ocpp: not authorized")
+```
+
+ErrNotAuthorized is what a Call or Send returns, wrapped next to the MessageAuthorizer's error, when the authorizer refused the outgoing CALL or SEND: nothing was sent. An incoming CALL that the authorizer refused is reported to Metrics.OnCallHandled with an error that wraps it.
 
 ```go
 var ErrUnexpectedResponse = errors.New("ocpp: unexpected response")
@@ -208,14 +224,97 @@ type ConnInfo struct {
 	StationID string
 	Version   Version // zero before the handshake completes
 	Role      Role    // the local role
-	SessionID string  // random, unique per connection; for correlating logs
+	// SessionID is random and unique per connection, on both ends: the key
+	// that joins the facts of one connection (its decisions, its calls and
+	// its end). A client gets a new one for each connection it opens. It is
+	// empty before the handshake completes (OnConnectFailed,
+	// OnReconnectAttempt, a decision about a connection). It is never a
+	// good metric label: it has one value per connection.
+	SessionID string
 	// Compression is true when the handshake negotiated permessage-deflate
 	// (RFC 7692); false before the handshake completes.
 	Compression bool
+	// RemoteAddr is, on the server, the network address of the station's
+	// HTTP request (http.Request.RemoteAddr: a proxy's address when the
+	// station connects through one), also for a refused connection. It is
+	// empty on the client.
+	RemoteAddr string
 }
 ```
 
 ConnInfo identifies a connection in callbacks.
+
+How each field was established: StationID is the identity the station claims, the last path segment of the URL. On the server it is checked against a credential only as far as the configured Authenticator checks it (server.BasicAuth binds it to the Basic user name and password, server.CertificateAuth to the CommonName of a verified client certificate); with server.WithoutAuthentication it stays claimed. On the client it is the client's own identity. RemoteAddr is a network address. SessionID is the library's.
+
+### type Decision
+
+```go
+type Decision struct {
+	// Info identifies what was decided. For a message: the connection
+	// (Info.SessionID, also in every Metrics callback of that connection),
+	// the action, the message ID and the direction. For a connection
+	// (the server's Authenticator): Info.StationID and Info.RemoteAddr of
+	// the request, Info.Role CSMS, and empty Action, MessageID, SessionID
+	// and Direction, since no session exists yet.
+	Info CallInfo
+	// Send is true for a SEND (OCPP 2.1).
+	Send bool
+	// Outcome is how the decision ended.
+	Outcome DecisionOutcome
+	// Err is nil when allowed; otherwise the decision point's error, or an
+	// error wrapping ErrHandlerPanic (DecisionFailed) or ErrDecisionEnded
+	// (DecisionEnded).
+	Err error
+	// Duration is how long the decision point ran.
+	Duration time.Duration
+}
+```
+
+Decision is one decision of a decision point, as a DecisionObserver gets it: a MessageAuthorizer's about a CALL or SEND, or, on the server, the Authenticator's about a connection.
+
+It reports the stage "decided" and no later one: an allowed incoming CALL is reported before its handler runs, an allowed outgoing one before it is queued, and an allowed connection before the limits are checked and the WebSocket upgrade is made. Whether the handler then ran, the answer was written or the connection was opened are other facts (Metrics.OnCallHandled, OnCallDone, OnConnect, OnConnectFailed).
+
+### type DecisionObserver
+
+```go
+type DecisionObserver func(Decision)
+```
+
+DecisionObserver receives every decision of the decision points of a client or server (WithDecisionObserver), allowed ones included. It is called synchronously, after the decision and before the library acts on it, on the goroutine that decided: the connection's dispatcher, the goroutine of a Call or Send, or the HTTP request of a station's handshake; what waits meanwhile is what waits for the decision point. It must return at once: an application that forwards decisions elsewhere queues them itself, and counts what it drops.
+
+It cannot change an outcome: the decision is taken before it is called, and one that panics is recovered and logged. The Decision is the observer's own copy.
+
+### type DecisionOutcome
+
+```go
+type DecisionOutcome uint8
+```
+
+DecisionOutcome is how a decision ended.
+
+```go
+const (
+	// DecisionAllowed: the decision point returned nil, in time.
+	DecisionAllowed DecisionOutcome = iota + 1
+	// DecisionRefused: it returned an error.
+	DecisionRefused
+	// DecisionFailed: it panicked or called runtime.Goexit; refused.
+	DecisionFailed
+	// DecisionEnded: it allowed after the event that ends a pending
+	// decision (ErrDecisionEnded); refused.
+	DecisionEnded
+)
+```
+
+The outcomes.
+
+#### func (DecisionOutcome) String
+
+```go
+func (o DecisionOutcome) String() string
+```
+
+String returns the outcome's name: "allowed", "refused", "failed" or "ended".
 
 ### type Direction
 
@@ -319,7 +418,7 @@ The CALLERROR error codes of OCPP-J 1.6 §4.2.3 and OCPP 2.0.1/2.1 Part 4 §4.3.
 type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 ```
 
-FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It runs synchronously on the connection's reader or writer, so it must not block, and it must not retain or modify frame, which is borrowed for the call. It must not call Close, and it must return normally: it is not recovered.
+FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It runs synchronously on the connection's reader or writer, so it must not block, and it must not retain or modify frame, which is borrowed for the call. It must not call Close. One that panics is recovered and logged, and the connection goes on; one that calls runtime.Goexit ends the reader or writer it runs on, and the connection is closed as lost, with an error wrapping ErrHandlerPanic.
 
 ### type Interceptor
 
@@ -327,9 +426,77 @@ FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It runs syn
 type Interceptor func(ctx context.Context, info CallInfo, next func(context.Context) error) error
 ```
 
-Interceptor wraps an outgoing call (client and server option WithCallInterceptor) or the handling of an incoming one (WithHandlerInterceptor). It must call next exactly once, with ctx or a context derived from it, and return its error or an error of its own. This is where tracing spans start and end.
+Interceptor wraps an outgoing call (client and server option WithCallInterceptor) or the handling of an incoming one (WithHandlerInterceptor). It must call next exactly once, with ctx or a context derived from it, and return its error or an error of its own. This is where tracing spans start and end. An interceptor is not a decision point: to refuse messages, use WithMessageAuthorizer, which runs before the interceptors. (A handler interceptor that returns without calling next answers with its error as a handler would, and a call interceptor that does so sends nothing; neither is reported as a decision.)
 
 A handler interceptor runs on the connection's dispatcher goroutine, around the handler of an incoming CALL or SEND. When it does not return normally it is recovered like a handler: logged with its stack, reported to Metrics.OnCallHandled as ErrHandlerPanic, a CALL is answered with InternalError, and the connection goes on. A call interceptor runs on the goroutine that calls Call or Send, and is not recovered: what it raises reaches that caller.
+
+### type MessageAuthorizer
+
+```go
+type MessageAuthorizer interface {
+	AuthorizeMessage(ctx context.Context, r MessageRequest) error
+}
+```
+
+MessageAuthorizer decides whether a CALL or SEND may be handled (incoming) or sent (outgoing), so that an application enforces its own rules for what each peer may ask and what its own components may send in one place, before any handler and before anything is sent. Set it with the server's or the client's WithMessageAuthorizer; without it every message goes on as the protocol says.
+
+A nil error allows; any error refuses. It is supplemental: it is asked after the frame has been decoded and before the version package validates the payload, and validation, the direction and version checks and the handler's own answer still apply to what it allows, so it can refuse what they would allow and never allow what they refuse.
+
+  - An incoming CALL that is refused is answered with a CALLERROR: the code of a \*CallError the authorizer returned (wrapped or not) when the version defines it, with its description and details; otherwise SecurityError with no description. The error text stays local. Its handler does not run.
+  - An incoming SEND that is refused is dropped: a SEND has no answer.
+  - An outgoing CALL or SEND that is refused is not sent: Call or Send returns an error wrapping ErrNotAuthorized and the authorizer's error.
+
+An authorizer that panics or calls runtime.Goexit refuses: an incoming CALL is answered with InternalError, and the connection goes on, as after a handler that does not return normally; an outgoing one is not sent, and its Call returns an error wrapping ErrNotAuthorized and ErrHandlerPanic (after a Goexit the caller's goroutine has ended).
+
+Where it runs, and what waits: an incoming message is decided on the connection's dispatcher goroutine, in arrival order with the CALLs and SENDs of that connection, as its handler would run: while it runs, the later messages of that connection wait in its incoming queue (16 messages), then reading waits, and nothing of any other connection does. An outgoing message is decided on the goroutine that calls Call or Send, before it waits for the outgoing slot.
+
+Its context: for an incoming message, the connection's, cancelled when the connection ends (Close, Shutdown's close, a lost connection, a replacement), with no deadline of the library's; for an outgoing message, the caller's. The end of the connection ends a pending decision: one that allows after the connection of its incoming message ended refuses, with ErrDecisionEnded, and the handler does not run. Shutdown and Drain do not end it: an incoming CALL whose decision has started counts as started, and Shutdown waits for it as for a handler. A decision that blocks grants nothing while it blocks, and holds the dispatcher of its connection until it returns or its context ends; the library cannot end the callback earlier.
+
+What it grants: one message, handled once or sent once. Functions the handler registers with AfterResponse, and what the application does later because of the message (a reservation, a charging profile with a start time, a scheduled firmware update), are the application's: the authorizer is not asked again for them.
+
+Called from the authorizer, Close of the connection makes the decision late, and so refused; Shutdown waits for it (and so until its own context ends), as from a handler.
+
+### type MessageAuthorizerFunc
+
+```go
+type MessageAuthorizerFunc func(ctx context.Context, r MessageRequest) error
+```
+
+MessageAuthorizerFunc adapts a function to a MessageAuthorizer.
+
+#### func (MessageAuthorizerFunc) AuthorizeMessage
+
+```go
+func (f MessageAuthorizerFunc) AuthorizeMessage(ctx context.Context, r MessageRequest) error
+```
+
+AuthorizeMessage calls f.
+
+### type MessageRequest
+
+```go
+type MessageRequest struct {
+	// CallInfo is the connection (ConnInfo, with its SessionID), the
+	// action, the message ID and the direction: Incoming for a message the
+	// peer sent, Outgoing for one this end is about to send. For an
+	// incoming message the action is the peer's, also when it is not an
+	// action of the version.
+	CallInfo
+	// Send is true for a SEND (OCPP 2.1), which is never answered.
+	Send bool
+	// Payload is a copy of the message's payload: for an incoming message
+	// as it arrived, before the version package decoded or validated it;
+	// for an outgoing one as it will be sent.
+	Payload json.RawMessage
+	// Peer is the other end of the connection, as a handler gets it: a
+	// *server.Session on the server, the *client.Client on the client.
+	Peer Peer
+}
+```
+
+MessageRequest is what a MessageAuthorizer decides on: one CALL or SEND, incoming before its handler, outgoing before it is sent.
+
+It is a description: changing it, its Payload included, changes nothing the library executes.
 
 ### type Metrics
 
@@ -338,7 +505,12 @@ type Metrics interface {
 	// OnConnect is called when a connection opens.
 	OnConnect(info ConnInfo)
 	// OnConnectFailed is called when a client's dial or a server's
-	// handshake fails. info.Version is zero.
+	// handshake fails. On the client info.Version is zero; on the server it
+	// is the version chosen from the station's offer once that is decided
+	// (zero when the station offered none the server has a handler for),
+	// and info.StationID and info.RemoteAddr are the station's claim and
+	// address. The server's err wraps the sentinel of the step that refused
+	// (server.ErrInvalidIdentity and the others).
 	OnConnectFailed(info ConnInfo, err error)
 	// OnDisconnect is called when an open connection ends; err is nil after
 	// a local Close.
@@ -357,8 +529,15 @@ type Metrics interface {
 	// version, or with a request that cannot be marshalled. An outgoing
 	// SEND (OCPP 2.1) is reported when it is queued.
 	OnCallDone(info ConnInfo, action string, d time.Duration, err error)
-	// OnCallHandled is called when an incoming CALL has been answered, with
-	// the handler's duration and its error.
+	// OnCallHandled is called once for every incoming CALL that is
+	// dispatched, when its answer is decided: after its handler returned
+	// (or after a MessageAuthorizer refused it, with an error wrapping
+	// ErrNotAuthorized, or when the handler or the authorizer did not
+	// return normally, with ErrHandlerPanic), and before the answer is
+	// queued and written: it does not say that the peer received it. d runs
+	// from the start of the dispatch, the decision included. It is also
+	// called for every incoming SEND (2.1) dispatched, once its handler
+	// returned or it was refused.
 	OnCallHandled(info ConnInfo, action string, d time.Duration, err error)
 	// OnProtocolError is called for a frame that violates OCPP-J, and for a
 	// response that matches no pending CALL (late or unknown).
@@ -366,9 +545,9 @@ type Metrics interface {
 }
 ```
 
-Metrics receives events for metrics. Callbacks are synchronous and must be safe for concurrent use and must not block. They run on the goroutine where the event happens: the connection's reader or dispatcher, the goroutine of a Call, Send, Connect or Close, the client's supervisor, or the HTTP request of a station's handshake. They must not call Close, and must return normally: they are not recovered.
+Metrics receives events for metrics. Callbacks are synchronous and must be safe for concurrent use and must not block. They run on the goroutine where the event happens: the connection's reader or dispatcher, the goroutine of a Call, Send, Connect or Close, the client's supervisor, or the HTTP request of a station's handshake. They must not call Close. A callback that panics is recovered and logged with its stack, and what the library was doing goes on as if it had returned: a callback cannot change an outcome. One that calls runtime.Goexit on a connection's goroutine closes that connection as lost (ErrHandlerPanic); on another goroutine it ends that goroutine, as Go does.
 
-Every callback gets the station identity in ConnInfo. Whether it becomes a metric label is the implementation's choice; labelling by station gives one series per station.
+Every callback gets the station identity in ConnInfo. Whether it becomes a metric label is the implementation's choice; labelling by station gives one series per station. The callbacks carry the connection (ConnInfo.SessionID) but not the message ID: they are for counts and durations. The facts of one message, keyed by its message ID, are its Decision (WithDecisionObserver) and the CallInfo the interceptors get.
 
 Embed NopMetrics so that an implementation keeps compiling when callbacks are added.
 

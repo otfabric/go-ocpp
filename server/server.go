@@ -27,6 +27,7 @@ import (
 
 	"github.com/otfabric/go-ocpp"
 	"github.com/otfabric/go-ocpp/internal/engine"
+	"github.com/otfabric/go-ocpp/internal/hooks"
 	"github.com/otfabric/go-ocpp/internal/transport"
 	"github.com/otfabric/go-ocpp/ocppj"
 )
@@ -34,6 +35,32 @@ import (
 // ErrReplaced is the Err of a session closed because the station connected
 // again (ReplaceExisting). It wraps ocpp.ErrClosed.
 var ErrReplaced = fmt.Errorf("%w: replaced by a new connection of the station", ocpp.ErrClosed)
+
+// The reasons for which the server refuses a connection, wrapped in the
+// error that Metrics.OnConnectFailed gets (errors.Is). The checks run in
+// the order of ServeHTTP: identity, Origin, authentication, subprotocol,
+// shutdown, an identity already connected, the station limit, the
+// WebSocket handshake. A refusal for a reason after ErrNotAuthenticated is
+// a connection the authenticator allowed.
+var (
+	// ErrInvalidIdentity: the URL does not end with a station identity
+	// (HTTP 404), or, on an OCPP 2.x connection, the identity is not an
+	// identifierString of at most 48 characters without ":" (HTTP 400).
+	ErrInvalidIdentity = errors.New("ocpp: invalid station identity")
+	// ErrOriginRefused: a browser's Origin names another host and
+	// WithOriginPatterns does not allow it (HTTP 403).
+	ErrOriginRefused = errors.New("ocpp: origin not allowed")
+	// ErrNotAuthenticated: the Authenticator refused (HTTP 404 for
+	// ErrUnknownStation, the code of a *StatusError, else 401), or did not
+	// return normally (HTTP 500; the error wraps ocpp.ErrHandlerPanic too).
+	// The Authenticator's own error is wrapped next to it.
+	ErrNotAuthenticated = errors.New("ocpp: authentication refused")
+	// ErrAlreadyConnected: RejectNew, and the identity has a session or a
+	// connection being admitted (HTTP 409).
+	ErrAlreadyConnected = errors.New("ocpp: station already connected")
+	// ErrStationLimit: WithMaxStations sessions exist (HTTP 503).
+	ErrStationLimit = errors.New("ocpp: station limit reached")
+)
 
 // Server is a CSMS endpoint for any number of charging stations. It is safe
 // for concurrent use.
@@ -62,6 +89,14 @@ func New(opts ...Option) (*Server, error) {
 	for v, d := range o.handlers {
 		if !v.Valid() || d == nil {
 			return nil, fmt.Errorf("%w: invalid version or nil dispatcher", ocpp.ErrInvalidOption)
+		}
+	}
+	if f, ok := o.auth.(AuthenticatorFunc); ok && f == nil {
+		return nil, fmt.Errorf("%w: a nil AuthenticatorFunc", ocpp.ErrInvalidOption)
+	}
+	if o.authorizerSet {
+		if f, ok := o.authorizer.(ocpp.MessageAuthorizerFunc); o.authorizer == nil || (ok && f == nil) {
+			return nil, fmt.Errorf("%w: WithMessageAuthorizer with a nil authorizer", ocpp.ErrInvalidOption)
 		}
 	}
 	if o.auth == nil && !o.noAuth {
@@ -94,15 +129,20 @@ func New(opts ...Option) (*Server, error) {
 	if math.IsNaN(o.incomingRate) || math.IsInf(o.incomingRate, 0) {
 		return nil, fmt.Errorf("%w: the incoming rate limit must be a finite number", ocpp.ErrInvalidOption)
 	}
-	if o.metrics == nil {
-		o.metrics = ocpp.NopMetrics{}
-	}
 	log := o.logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	log = log.With("component", "ocpp.server")
 	o.logger = log // the engine's entries carry the component too
+	// Observations that panic are recovered where they are called: they
+	// cannot change what the server does next (internal/hooks).
+	o.metrics = hooks.Metrics(o.metrics, log)
+	o.frameObserver = hooks.FrameObserver(o.frameObserver, log)
+	o.decisionObserver = hooks.DecisionObserver(o.decisionObserver, log)
+	if d, ok := o.handlers[ocpp.V21]; ok {
+		hooks.CheckSendDispatcher(d, log)
+	}
 	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}}, nil
 }
 
@@ -142,18 +182,22 @@ func (s *Server) Stations() []*Session {
 
 // ServeHTTP accepts one station's WebSocket connection and serves it until
 // it ends. Before the upgrade it authenticates and applies the limits; a
-// refusal is an HTTP error response. A station that offers no supported
-// subprotocol gets a completed handshake without one, and the connection
-// is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2).
+// refusal is an HTTP error response, reported to Metrics.OnConnectFailed
+// with an error that says why (ErrInvalidIdentity, ErrOriginRefused,
+// ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others
+// below). A station that offers no supported subprotocol gets a completed
+// handshake without one, and the connection is closed at once (OCPP-J 1.6
+// §3.1.2; 2.x Part 4 §3.2).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	info := ocpp.ConnInfo{Role: ocpp.CSMS, RemoteAddr: r.RemoteAddr}
 	id, ok := stationID(r.URL)
 	if !ok {
-		w.Header().Set("Connection", "close")
-		http.Error(w, "the URL must end with the station identity", http.StatusNotFound)
+		s.refuse(w, s.log.With("remote", r.RemoteAddr), info, http.StatusNotFound, "the URL must end with the station identity",
+			fmt.Errorf("%w: the URL does not end with a station identity", ErrInvalidIdentity))
 		return
 	}
 	log := s.log.With("station_id", id, "remote", r.RemoteAddr)
-	info := ocpp.ConnInfo{StationID: id, Role: ocpp.CSMS}
+	info.StationID = id
 
 	v, supported := s.selectVersion(r.Header)
 	info.Version = v
@@ -162,34 +206,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// characters. What the CSMS does with another is not specified;
 		// refusing it is an implementation choice (ARCHITECTURE.md).
 		s.refuse(w, log, info, http.StatusBadRequest, "invalid station identity",
-			fmt.Errorf("station identity %q is not an OCPP 2.x identity", id))
+			fmt.Errorf("%w: station identity %q is not an OCPP 2.x identity", ErrInvalidIdentity, id))
 		return
 	}
 	// The Origin check of the upgrade, done before the authenticator runs,
 	// so that a cross-origin browser request never reaches it.
 	if err := transport.CheckOrigin(r, s.o.originPatterns); err != nil {
-		s.refuse(w, log, info, http.StatusForbidden, http.StatusText(http.StatusForbidden), err)
+		s.refuse(w, log, info, http.StatusForbidden, http.StatusText(http.StatusForbidden), fmt.Errorf("%w: %w", ErrOriginRefused, err))
 		return
 	}
 	if s.o.auth != nil {
-		user, pass, hasBasic := r.BasicAuth()
-		err := s.o.auth.Authenticate(r.Context(), ConnectRequest{
-			StationID: id, Username: user, Password: Secret(pass), HasBasicAuth: hasBasic,
-			TLS: r.TLS, RemoteAddr: r.RemoteAddr, Request: r,
-		})
+		outcome, err := s.authenticate(w, r, id, info, log)
 		switch {
+		case outcome == ocpp.DecisionFailed:
+			return // refused by authenticate
+		case outcome == ocpp.DecisionEnded:
+			s.refuse(w, log, info, http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable), err)
+			return
 		case errors.Is(err, ErrUnknownStation):
 			// OCPP-J 1.6 §3.1.2, 2.x Part 4 §3.2: an identity the CSMS
 			// does not recognise SHOULD get 404.
-			s.refuse(w, log, info, http.StatusNotFound, "unknown station", fmt.Errorf("authentication: %w", err))
+			s.refuse(w, log, info, http.StatusNotFound, "unknown station", fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
 			return
 		case errors.As(err, new(*StatusError)) && statusOf(err) != http.StatusUnauthorized:
 			code := statusOf(err)
-			s.refuse(w, log, info, code, http.StatusText(code), fmt.Errorf("authentication: %w", err))
+			s.refuse(w, log, info, code, http.StatusText(code), fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
 			return
 		case err != nil:
 			w.Header().Set("WWW-Authenticate", `Basic realm="OCPP", charset="UTF-8"`)
-			s.refuse(w, log, info, http.StatusUnauthorized, "unauthorized", fmt.Errorf("authentication: %w", err))
+			s.refuse(w, log, info, http.StatusUnauthorized, "unauthorized", fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
 			return
 		}
 	}
@@ -215,11 +260,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case existing && s.o.replace == RejectNew:
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusConflict, "station already connected", errors.New("station already connected"))
+		s.refuse(w, log, info, http.StatusConflict, "station already connected", ErrAlreadyConnected)
 		return
 	case !existing && len(s.sessions)+s.admitting >= s.o.maxStations:
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations", errors.New("station limit reached"))
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations", ErrStationLimit)
 		return
 	}
 	s.admitting++
@@ -262,6 +307,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		CallInterceptor:    s.o.callInterceptor,
 		HandlerInterceptor: s.o.handlerInterceptor,
 		FrameObserver:      s.o.frameObserver,
+		Authorizer:         s.o.authorizer,
+		DecisionObserver:   s.o.decisionObserver,
 	})
 
 	s.mu.Lock()
@@ -276,6 +323,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.sessions[id] = sess
 	s.mu.Unlock()
 	sess.ep.Start()
+	// From here the session is registered. Its removal and the report of
+	// its end are deferred, so that application code on this goroutine that
+	// does not return normally (an onConnect that calls runtime.Goexit)
+	// cannot leave it registered after it has ended.
+	defer s.ended(sess, info, log)
 	if old != nil {
 		log.Info("session replaced", "old_session_id", old.sessionID)
 		old.ep.CloseWith(ErrReplaced, transport.StatusPolicy, "replaced by a new connection")
@@ -286,12 +338,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.o.onConnect != nil {
 		s.connected(log, sess)
 	}
+}
 
+// ended waits for the end of the registered session sess, removes it, and
+// reports its end.
+func (s *Server) ended(sess *Session, info ocpp.ConnInfo, log *slog.Logger) {
 	<-sess.ep.Done()
 
 	s.mu.Lock()
-	if s.sessions[id] == sess {
-		delete(s.sessions, id)
+	if s.sessions[sess.id] == sess {
+		delete(s.sessions, sess.id)
 	}
 	s.mu.Unlock()
 	cause := sess.ep.Err()
@@ -308,16 +364,74 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// connected runs the onConnect function of WithSessionHandler. A panic in it
-// is logged, like a handler's: it must not unwind ServeHTTP, which would leave
-// the session registered after it ends.
+// authenticate asks the Authenticator about the station's request and
+// reports the decision. It returns how the decision ended, and the error
+// that refuses: the Authenticator's (DecisionRefused), or one wrapping
+// ocpp.ErrDecisionEnded when it allowed after the request's context ended
+// or Shutdown began (DecisionEnded). An Authenticator that does not return
+// normally (DecisionFailed) is refused here, with HTTP 500: a panic is
+// recovered; after runtime.Goexit the refusal is deferred code of this
+// goroutine, which then ends, and the HTTP server closes the connection.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string, info ocpp.ConnInfo, log *slog.Logger) (outcome ocpp.DecisionOutcome, err error) {
+	start := time.Now()
+	user, pass, hasBasic := r.BasicAuth()
+	req := ConnectRequest{
+		StationID: id, Username: user, Password: Secret(pass), HasBasicAuth: hasBasic,
+		TLS: r.TLS, RemoteAddr: r.RemoteAddr, Request: r,
+	}
+	returned := false
+	defer func() {
+		if p := recover(); p != nil {
+			log.Error("authenticator did not return normally; refused", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: %v", ocpp.ErrHandlerPanic, p)
+		} else if !returned {
+			log.Error("authenticator did not return normally (runtime.Goexit); refused")
+			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: runtime.Goexit", ocpp.ErrHandlerPanic)
+		}
+		if o := s.o.decisionObserver; o != nil {
+			o(ocpp.Decision{Info: ocpp.CallInfo{ConnInfo: info}, Outcome: outcome, Err: err, Duration: time.Since(start)})
+		}
+		if outcome == ocpp.DecisionFailed {
+			s.refuse(w, log, info, http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError),
+				fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
+		}
+	}()
+	err = s.o.auth.Authenticate(r.Context(), req)
+	returned = true
+	switch {
+	case err != nil:
+		return ocpp.DecisionRefused, err
+	case r.Context().Err() != nil:
+		// The station's request ended (it left, or the HTTP server closed
+		// its connection) while the authenticator ran.
+		return ocpp.DecisionEnded, fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, r.Context().Err())
+	case s.isClosing():
+		return ocpp.DecisionEnded, fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, ocpp.ErrClosed)
+	}
+	return ocpp.DecisionAllowed, nil
+}
+
+func (s *Server) isClosing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closing
+}
+
+// connected runs the onConnect function of WithSessionHandler. One that
+// does not return normally is logged, like a handler: a panic is recovered,
+// and after runtime.Goexit the session goes on, with its end reported by
+// the deferred code of ServeHTTP.
 func (s *Server) connected(log *slog.Logger, sess *Session) {
+	returned := false
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("session handler panic", "session_id", sess.sessionID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		} else if !returned {
+			log.Error("session handler did not return normally (runtime.Goexit)", "session_id", sess.sessionID)
 		}
 	}()
 	s.o.onConnect(sess)
+	returned = true
 }
 
 func (s *Server) refuse(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo, status int, msg string, err error) {

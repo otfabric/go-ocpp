@@ -52,10 +52,14 @@ var (
 	// ErrInvalidOption is returned by constructors given an invalid option.
 	ErrInvalidOption = errors.New("ocpp: invalid option")
 
-	// ErrHandlerPanic is reported through Metrics.OnCallHandled when a
-	// handler, or the handler interceptor around it, did not return
-	// normally. It is recovered, logged with its stack, and the CALL
-	// answered with InternalError.
+	// ErrHandlerPanic is reported when application code the library calls
+	// did not return normally: it panicked or called runtime.Goexit. For a
+	// handler, the handler interceptor around it, or a MessageAuthorizer
+	// deciding an incoming message, it is reported through
+	// Metrics.OnCallHandled and the CALL is answered with InternalError;
+	// the connection goes on. A refused outgoing message, a refused
+	// connection (server), and a connection closed because a callback ended
+	// its reader or writer goroutine have errors that wrap it too.
 	ErrHandlerPanic = errors.New("ocpp: handler panic")
 )
 

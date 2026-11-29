@@ -11,13 +11,19 @@
 // CALLs take a single slot, because OCPP-J allows one outstanding CALL per
 // direction (SPECIFICATIONS.md T6); callers wait for it in a bounded queue.
 //
-// Application code runs on these goroutines: the dispatcher's handlers and
-// the handler interceptor on the dispatcher; and, on a goroutine of their
-// own per handled CALL, the functions a handler registered with
-// ocpp.AfterResponse. All of it is recovered where it is called when it does
-// not return normally, logged with its stack, and the endpoint goes on. The
-// frame observer and the metrics callbacks also run on them, and are not
-// recovered.
+// Application code runs on these goroutines: the message authorizer, the
+// dispatcher's handlers and the handler interceptor on the dispatcher; and,
+// on a goroutine of their own per handled CALL, the functions a handler
+// registered with ocpp.AfterResponse. All of it is recovered where it is
+// called when it does not return normally, logged with its stack, and the
+// endpoint goes on. That includes runtime.Goexit, which recover does not
+// see: deferred code answers the message, and a new dispatcher goroutine
+// (or AfterResponse goroutine) takes over. The frame observer, the metrics
+// callbacks and the decision observer also run on them; the owners
+// (client, server) wrap them so that a panic is recovered (internal/hooks).
+// A Goexit in one of them on the reader, the writer or the pinger closes the
+// connection as lost: those goroutines cannot be replaced halfway through a
+// frame.
 package engine
 
 import (
@@ -80,6 +86,11 @@ type Config struct {
 	CallInterceptor    ocpp.Interceptor
 	HandlerInterceptor ocpp.Interceptor
 	FrameObserver      ocpp.FrameObserver
+	// Authorizer decides every incoming CALL and SEND before its handler,
+	// and every outgoing one before it is sent (authorize.go). Nil: none.
+	Authorizer ocpp.MessageAuthorizer
+	// DecisionObserver gets every decision of Authorizer. Nil: none.
+	DecisionObserver ocpp.DecisionObserver
 	// NewMessageID returns a message ID of at most 36 characters, unique on
 	// the connection. Nil: a random UUID.
 	NewMessageID func() string
@@ -183,7 +194,7 @@ func New(conn transport.Conn, cfg Config) *Endpoint {
 		log = slog.New(slog.DiscardHandler)
 	}
 	log = log.With("station_id", cfg.Info.StationID, "ocpp_version", cfg.Info.Version.String())
-	if cfg.Info.SessionID != "" { // the server's; a client has none
+	if cfg.Info.SessionID != "" {
 		log = log.With("session_id", cfg.Info.SessionID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -210,13 +221,13 @@ func (e *Endpoint) Start() {
 	e.startOnce.Do(func() {
 		var io sync.WaitGroup
 		io.Add(2)
-		go func() { defer io.Done(); e.readLoop() }()
-		go func() { defer io.Done(); e.writeLoop() }()
+		go func() { defer io.Done(); e.guarded("reader", e.readLoop) }()
+		go func() { defer io.Done(); e.guarded("writer", e.writeLoop) }()
 		if e.cfg.PingInterval > 0 {
-			io.Go(func() { ; e.pingLoop() })
+			io.Go(func() { e.guarded("pinger", e.pingLoop) })
 		}
 		dispatched := make(chan struct{})
-		go func() { defer close(dispatched); e.dispatchLoop() }()
+		go e.runDispatcher(dispatched)
 		go func() {
 			io.Wait()
 			close(e.ioDone)
@@ -341,6 +352,42 @@ func (e *Endpoint) shutdown(cause error, code int, reason string) {
 			e.log.Info("connection lost", "error", cause)
 		}
 	})
+}
+
+// guarded runs loop, one of the connection's I/O goroutines. When
+// application code on it (a frame observer, a metrics callback) calls
+// runtime.Goexit, loop does not return and the goroutine ends: the
+// connection is then closed as lost, so that it is not left open without
+// its reader, writer or pinger.
+func (e *Endpoint) guarded(name string, loop func()) {
+	returned := false
+	defer func() {
+		if !returned {
+			e.log.Error("a callback ended the connection's goroutine (runtime.Goexit); closing", "goroutine", name)
+			e.shutdown(lost(fmt.Errorf("%w: a callback on the connection's %s called runtime.Goexit", ocpp.ErrHandlerPanic, name)), transport.StatusInternalError, "")
+		}
+	}()
+	loop()
+	returned = true
+}
+
+// runDispatcher runs the dispatcher and closes dispatched when it returns.
+// When application code on it ends the goroutine (runtime.Goexit in a
+// handler, the handler interceptor or the authorizer), the message has
+// been answered and reported by deferred code (dispatch, handle,
+// handleSend), and a new goroutine goes on with the next message: the
+// connection goes on, as after a panic.
+func (e *Endpoint) runDispatcher(dispatched chan struct{}) {
+	returned := false
+	defer func() {
+		if !returned {
+			go e.runDispatcher(dispatched)
+			return
+		}
+		close(dispatched)
+	}()
+	e.dispatchLoop()
+	returned = true
 }
 
 // lost wraps err as a lost connection.

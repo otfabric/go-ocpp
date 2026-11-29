@@ -65,7 +65,8 @@ Charging Station                      CSMS
 ```text
 go-ocpp/
 ├── *.go               package ocpp: Version, Peer, Caller, Dispatcher, CallError,
-│                      sentinel errors, Metrics, interceptors, State
+│                      sentinel errors, Metrics, interceptors, State,
+│                      MessageAuthorizer, Decision
 ├── ocppj/             OCPP-J frame codec; error codes per version
 ├── ocpp16/            OCPP 1.6J messages, enums, validation, handlers (generated)
 ├── ocpp201/           OCPP 2.0.1, same shape
@@ -75,6 +76,7 @@ go-ocpp/
 ├── server/            CSMS role
 ├── internal/
 │   ├── engine/        the RPC endpoint shared by client and server
+│   ├── hooks/         recovery of the observation callbacks (metrics, observers, state handler)
 │   ├── transport/     the WebSocket adapter (ADR 0002)
 │   ├── gen/           the schema-to-Go generator (go generate in each version package)
 │   ├── wire/          the runtime of the generated code
@@ -98,6 +100,7 @@ The import rules are checked by a test (`imports_test.go`):
 - `internal/jsontext` imports the standard library only.
 - `internal/schematest`, the only importer of the reference JSON Schema
   validator, and `internal/leakcheck` are imported by tests only.
+- `internal/hooks` imports `ocpp` and the standard library only.
 - `client` and `server` import `ocpp`, `ocppj` and `internal/...`. They do not
   import any version package. A version is plugged in as an
   `ocpp.Dispatcher` (see below).
@@ -243,15 +246,36 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
   handler sends a CALL of its own: for example, a CSMS that sends
   GetConfiguration from inside its BootNotification handler. The handler
   context is cancelled when the connection closes.
-- **Application code on the engine's goroutines.** A handler, the handler
-  interceptor around it, and the functions a handler registers with
-  `ocpp.AfterResponse` (which run on a goroutine of their own per handled
-  CALL, after the response is queued) are recovered where the engine calls
-  them when they do not return normally, and logged with their stack. A
-  handler or interceptor is then reported as `ErrHandlerPanic` and its CALL
-  answered with `InternalError`; of the registered functions the next one
-  runs. The endpoint goes on in each case. The frame observer and the
-  metrics callbacks are not recovered: they must return.
+- **Application code on the engine's goroutines.** The message authorizer,
+  a handler, the handler interceptor around it, and the functions a
+  handler registers with `ocpp.AfterResponse` (which run on a goroutine of
+  their own per handled CALL, after the response is queued) are recovered
+  where the engine calls them when they do not return normally, and logged
+  with their stack. `recover` does not see `runtime.Goexit`, so each call
+  site also records whether the code returned, in a deferred function: a
+  CALL is answered by deferred code, so it is answered also after a
+  `Goexit`. The authorizer, a handler or interceptor is then reported as
+  `ErrHandlerPanic` and its CALL answered with `InternalError`; of the
+  registered functions the next one runs. The endpoint goes on in each
+  case: after a `Goexit` on the dispatcher a new dispatcher goroutine takes
+  the next message, and after one in a registered function a new goroutine
+  runs the rest. The frame observer and the metrics callbacks are wrapped
+  by `internal/hooks`, which recovers a panic; a `Goexit` in one ends the
+  reader, writer or pinger it ran on, and the engine then closes the
+  connection as lost (1011, `ErrHandlerPanic`) rather than leave it half
+  served.
+- **The message authorizer.** Asked for each incoming CALL and SEND on the
+  dispatcher before the handler interceptor, and for each outgoing one in
+  `Call` and `Send` before the call interceptor and the outgoing slot
+  (`internal/engine/authorize.go`). It gets a copy of the payload. A
+  refused incoming CALL gets a CALLERROR (`SecurityError` unless it
+  returned a `*CallError`); a refused SEND is dropped; a refused outgoing
+  message is not sent. An allow after the connection ended refuses
+  (`ErrDecisionEnded`).
+- **Results before CALLs.** The writer sends queued results (CALLRESULT,
+  CALLERROR) before an outgoing CALL taken at the same time, so that a
+  CALL a handler starts after its response is queued (`AfterResponse`) is
+  written after that response.
 - **Incoming SENDs (2.1).** SENDs are dispatched in the same queue as CALLs,
   so a handler sees them in arrival order, to the dispatcher's
   `ocpp.SendDispatcher` method. Nothing is sent back (T5): an invalid SEND,
@@ -560,6 +584,13 @@ if ok {
   depending on OpenTelemetry.
 - **Frame observer.** `WithFrameObserver` sees every frame sent and received.
   ocppctl's trace and replay features need it (R13).
+- **Decisions.** `WithDecisionObserver` receives every decision of the
+  server's `Authenticator` and of the message authorizer, with its outcome
+  (allowed, refused, failed, ended), error and duration.
+- **Recovered observations.** Metrics, frame observers, decision observers
+  and the client's state handler are wrapped in `internal/hooks` when set:
+  a panic is recovered and logged, and nothing is wrapped when they are
+  unset, so the unset path costs nothing.
 
 [OBSERVABILITY.md](OBSERVABILITY.md) has the details.
 

@@ -12,15 +12,18 @@ Without them the library is silent.
 | Level | What |
 |---|---|
 | Debug | Each call done or handled, with its duration; connections closed locally; a ping that is not counted because reading waits for the incoming queue |
-| Info | Listening, connected, disconnected, session replaced, connection lost; CALLERRORs a handler chose to send |
+| Debug | A message the message authorizer allowed |
+| Info | Listening, connected, disconnected, session replaced, connection lost; CALLERRORs a handler chose to send; a message the message authorizer refused (with `outcome` and `error`) |
 | Warn | Connect failures; refused connections; malformed frames; unexpected responses; a missing pong; too many malformed frames |
 | Error | Handler errors and panics (answered with `InternalError`; a panic with its `panic` value and `stack`); handler error codes the version does not define; a panic in the server's onConnect session handler (the session goes on) |
 | Error | A handler interceptor, or a function registered with `ocpp.AfterResponse`, that does not return normally: recovered, and logged with the recovered value, the `stack`, and the `action` and `message_id` of the CALL (the connection goes on) |
+| Error | A message authorizer or an `Authenticator` that does not return normally (refused); a handler that calls `runtime.Goexit`; an observation callback that panicked (`callback`, `panic`, `stack`; recovered); a callback that ended a connection's reader, writer or pinger with `runtime.Goexit` (`goroutine`; the connection is closed) |
 
 Attributes: `component` (`ocpp.client` or `ocpp.server`, on every entry),
 `station_id`, `ocpp_version`, `session_id`, `message_id`, `action`,
 `direction`, `duration`, `error`, `error_code`, `remote`, `status`, `addr`,
-`panic`, `stack`.
+`panic`, `stack`, `outcome`, `callback`, `goroutine`. The client's entries
+of a connection carry its `session_id` too.
 
 A handler panic is also reported to `Metrics.OnCallHandled` with an error
 wrapping `ocpp.ErrHandlerPanic`.
@@ -37,19 +40,22 @@ checks that a password used for Basic authentication appears in no log line.
 where the event happens (a connection's reader or dispatcher, the goroutine
 of a `Call`, `Connect` or `Close`, the client's supervisor, the HTTP request
 of a handshake). They must be safe for
-concurrent use, must not block, must not call `Close`, and must return
-normally: they are not recovered. Embed
+concurrent use, must not block and must not call `Close`. A method that
+panics is recovered, logged at Error with its stack, and changes nothing
+the library was doing; one that calls `runtime.Goexit` on a connection's
+reader, writer or pinger closes that connection as lost
+(`ErrHandlerPanic`). Embed
 `ocpp.NopMetrics` so that an implementation keeps compiling when callbacks
 are added.
 
 | Callback | When |
 |---|---|
 | `OnConnect(info)` | A connection opens |
-| `OnConnectFailed(info, err)` | A client's connect fails, or the server refuses a connection (subprotocol, authentication, limits, handshake) |
+| `OnConnectFailed(info, err)` | A client's connect fails, or the server refuses a connection (identity, Origin, authentication, subprotocol, shutdown, limits, handshake); the server's `err` wraps the sentinel of the step ([ERRORS.md](ERRORS.md#refused-connections)) |
 | `OnDisconnect(info, err)` | An open connection ends; `err` is nil after a local close, `server.ErrReplaced` for a replaced session |
 | `OnReconnectAttempt(info, n)` | Before a client's n-th redial |
 | `OnCallDone(info, action, d, err)` | An outgoing CALL ends, once, with the error `Call` returns: nil, `*CallError`, `ErrTimeout`, `ErrBusy`, the error of the caller's context, a connection error, or, reported after the response is decoded, a response that failed validation (wrapping `ErrProtocol`). `d` is the time since the CALL took the outgoing slot, or the time it waited when it never had it. Not reported: a `Call` that fails before it reaches a connection (a client that is not connected or is closed, `Shutdown` begun, a wrong direction or version, a request that cannot be marshalled). An outgoing SEND (2.1) ends when it is queued |
-| `OnCallHandled(info, action, d, err)` | An incoming CALL has been answered, or an incoming SEND (2.1) handled |
+| `OnCallHandled(info, action, d, err)` | The answer to an incoming CALL is decided, before it is queued and written; an incoming SEND (2.1) handled or dropped. `err` wraps `ErrNotAuthorized` when the message authorizer refused, `ErrHandlerPanic` when application code did not return normally |
 | `OnProtocolError(info, err)` | A malformed frame, a response matching no pending CALL (`ErrUnexpectedResponse`), or a CALLRESULTERROR received (2.1) |
 
 `ConnInfo.Compression` says whether the connection's handshake negotiated
@@ -65,6 +71,55 @@ and the identity in `OnConnectFailed`, which a refused connection reports
 before any authentication. Map actions outside the version's set (`ocpp16.Actions`
 and the like) to a fixed value, and leave the identity out of failed-connection labels, or a hostile
 peer can create any number of series ([LIMITATIONS.md](LIMITATIONS.md#bounds-left-to-the-application)).
+
+## Security-relevant facts
+
+What a security operator needs to see, per fact: where it is reported,
+the stage it names, and the key that joins it to the other facts of the
+same connection.
+
+| Fact | Reported by | Stage | Key |
+|---|---|---|---|
+| A connection refused before the upgrade | `OnConnectFailed`, Warn log | refused (no session) | `RemoteAddr`, `StationID` (the claimed one) |
+| An admission decision | `WithDecisionObserver` (`Decision` with `Info.StationID`, `Info.RemoteAddr`; `Outcome`, `Err`, `Duration`) | decided, before the upgrade | `RemoteAddr`, `StationID` |
+| A connection admitted | `OnConnect`, Info log | open | `SessionID` (from here on, both ends) |
+| A message decision | `WithDecisionObserver` (`Decision` with `Info` = the message's `CallInfo`, `Send`) | decided, before the handler or before it is queued | `SessionID`, `MessageID` |
+| An incoming CALL answered | `OnCallHandled` | answer decided, before it is written | `SessionID` (the log has `message_id`) |
+| An outgoing CALL ended | `OnCallDone` | ended | `SessionID` |
+| A malformed or unexpected frame | `OnProtocolError`, Warn log | received, dropped or answered | `SessionID` |
+| A connection ended | `OnDisconnect` | closed | `SessionID` |
+
+- Typed: every refusal and failure wraps a sentinel (`ErrNotAuthorized`,
+  `ErrDecisionEnded`, `ErrHandlerPanic`, the `server.Err*` of a refused
+  connection) next to the error that caused it; `Decision.Outcome` says
+  how a decision ended.
+- Keyed: `ConnInfo.SessionID` is a random identifier per connection on
+  both ends (on the client, new for each connection, also after a
+  reconnect), set from the handshake on; before it, `RemoteAddr` (server)
+  and the claimed `StationID`. Metrics carry the `ConnInfo` but not the
+  message ID; the decision observer and the log carry both.
+- A fact reports what is known when it is reported, and says so: a
+  `Decision` is the decision, not that the message was handled or sent
+  (`OnCallHandled`, `OnCallDone` say that); `OnCallHandled` is the answer
+  decided, not written (the write can still fail, which ends the
+  connection and is reported by `OnDisconnect`).
+- An observation cannot change an outcome: metrics, frame observers and
+  decision observers are called after the library decided, and one that
+  panics is recovered and logged. They run synchronously: one that blocks
+  delays the goroutine it runs on.
+- Configured means active, unset costs nothing: each is called for every
+  event of its kind once set, and nothing is wrapped, copied or allocated
+  for it when unset (`TestRequestPathAllocationBudgetUnset` holds the
+  request path to the allocations of v0.5.0).
+- Delivery: synchronous and in order per goroutine, at most once, never
+  queued or dropped by the library; a fact is not reported when the
+  process dies before it.
+- A dispatcher wrapped in an application type must forward
+  `DispatchSend` (implement `ocpp.SendDispatcher`), or the 2.1 SENDs it
+  should handle are dropped: logged at Warn ("SEND not processed") and
+  reported to `OnCallHandled` with an error. `client.New` and `server.New`
+  log at Warn when the dispatcher given for OCPP 2.1 does not implement
+  it.
 
 ## Tracing
 
@@ -83,7 +138,9 @@ A handler interceptor runs on the connection's dispatcher goroutine. When it
 does not return normally it is recovered like a handler: the CALL is
 answered with `InternalError`, and `OnCallHandled` gets `ErrHandlerPanic`. A
 call interceptor runs on the goroutine that calls `Call` or `Send`, and is
-not recovered.
+not recovered. Interceptors are for tracing, not decisions: the message
+authorizer decides before the handler interceptor runs and before the call
+interceptor is entered.
 
 `CallInfo` carries the station, version, role, session, action, message ID
 and direction. For incoming CALLs the action is the peer's: a span name built
@@ -94,17 +151,18 @@ from it has the cardinality the peer chooses (see Metrics).
 `WithFrameObserver(func(info, dir, frame))` sees every frame sent and
 received, as raw JSON, on the connection's reader or writer goroutine. It is
 meant for tracing tools such as ocppctl. It must not block or retain the
-slice, which is borrowed for the call, and it must return normally: it is
-not recovered.
+slice, which is borrowed for the call. A panic is recovered and logged; a
+`runtime.Goexit` closes the connection as lost.
 
 ## Connection state
 
 `client.WithStateHandler(func(state, err))` reports Connecting, Connected,
 Disconnected (with the cause) and Closed. It is called with the client's
-lock held, on the goroutine that changes the state, and must return
-normally. Without a handler, `Client.State` and `Client.Err` give the
+lock held, on the goroutine that changes the state; a panic is recovered
+and logged, and it must not call `runtime.Goexit`, which would leave the
+lock held. Without a handler, `Client.State` and `Client.Err` give the
 current state and the error of the last change, and `Client.Done` is
 closed once the client is closed. `server.WithSessionHandler` reports
 sessions starting and ending, on the goroutine of the station's HTTP
 request; an onConnect that does not return normally is recovered and
-logged.
+logged, and the session goes on.

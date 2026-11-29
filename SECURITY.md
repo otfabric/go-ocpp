@@ -86,15 +86,85 @@ Implemented in the client and server (Phase 2); see
   and responses that match no CALL are not counted by `WithMaxBadMessages`
   ([LIMITATIONS.md](LIMITATIONS.md#bounds-left-to-the-application)).
 - Application code that the library calls on a connection's goroutines
-  (handlers, handler interceptors, functions registered with
-  `ocpp.AfterResponse`) is recovered when it does not return normally and
-  logged with its stack; the connection goes on, and so do the other
-  sessions.
+  (message authorizers, handlers, handler interceptors, functions
+  registered with `ocpp.AfterResponse`) is recovered when it does not
+  return normally (a panic, or `runtime.Goexit`) and logged with its stack;
+  the connection goes on, and so do the other sessions. An observation
+  (metrics, frame observer, decision observer, state handler) that panics
+  is recovered and changes nothing; a `runtime.Goexit` in one on a
+  connection's reader, writer or pinger closes that connection
+  ([API.md](API.md#concurrency)).
 - Hardening tests cover slow handshakes, station floods, oversized
   messages, compression bombs, call floods, slow readers, half-open links
   and TLS refusals (expired, foreign-CA and missing client certificates,
   TLS below 1.2); the handshake, the engine and every dispatcher are
   fuzzed nightly.
+
+### Decision points
+
+The places where application code decides what a peer may do, and what
+each decision grants (SEC-R02 of the otfabric engineering policy):
+
+| Decision point | Layer | Kind | Asked about | Grants |
+|---|---|---|---|---|
+| `server.WithAuthenticator` (`Authenticator`) | WebSocket upgrade, before it | delegated: the library has no identity of its own | each upgrade request that passed the identity and Origin checks | one session for the identity, until its connection ends; not asked again on it |
+| `server.WithMessageAuthorizer`, `client.WithMessageAuthorizer` (`ocpp.MessageAuthorizer`) | OCPP-J message: an incoming one after the frame is decoded, before the version package validates it and before the handler interceptor and the handler; an outgoing one after it is checked and encoded, before it is queued | supplemental: what it allows is still checked and handled as without it | each incoming CALL and SEND, each outgoing CALL and SEND | that one message; nothing beyond it |
+
+Without them: the server needs an `Authenticator` or
+`WithoutAuthentication()`, named as such; without a message authorizer
+every message goes on as the protocol says, and authorization in OCPP
+terms (an idToken's, through `Authorize`) is the handlers' business. The
+handler interceptor and the call interceptor are for tracing; they are
+not decision points.
+
+For both:
+
+- Set means in force: a nil `AuthenticatorFunc` or a nil message
+  authorizer makes `New` fail; there is no option that sets one and
+  leaves it off.
+- Failure never grants. An error refuses. A panic or `runtime.Goexit`
+  refuses, is logged at Error and reported as `DecisionFailed`. A decision
+  that allows after the event that ends it refuses
+  (`ocpp.ErrDecisionEnded`, `DecisionEnded`): for the authenticator the
+  end of the station's request or the start of `Shutdown`, for the
+  message authorizer the end of the connection. `Drain` and `Shutdown` of a
+  session do not end a pending message decision: what was received before
+  the drain is decided and handled.
+- Before the effect, on every path: an incoming message is decided before
+  its handler on every version and for every action, including the 2.1
+  SENDs and actions without a handler; an outgoing one before it is
+  queued, for typed call functions and for `Call` and `Send` alike.
+  Responses (CALLRESULT, CALLERROR, CALLRESULTERROR), malformed frames and
+  the library's own answers (a CALLERROR for a malformed or invalid
+  message, `NotImplemented`) are not decided: they answer something
+  already decided, or grant nothing ([LIMITATIONS.md](LIMITATIONS.md#decision-points)).
+- Refused as OCPP-J says: an upgrade with an HTTP status
+  ([ERRORS.md](ERRORS.md#refused-connections)); a CALL with a CALLERROR
+  (`SecurityError`, or the authorizer's `*ocpp.CallError`), whose text
+  stays in the local log; a SEND by dropping it, since it has no answer; an
+  outgoing message by not sending it.
+- Identity: the authenticator gets the station's claim (the identity in
+  the URL, Basic credentials, the TLS state) and decides what it proves;
+  `BasicAuth` and `CertificateAuth` bind the identity to a credential,
+  `WithoutAuthentication` to nothing. The message authorizer gets
+  `ConnInfo` as established at admission: `StationID` is the admitted
+  identity, `SessionID` is the library's, `RemoteAddr` is the network
+  peer's (a proxy's, behind one) and proves nothing.
+- Goroutine and holds: the authenticator runs on the station's HTTP
+  request goroutine, with the request's context, holding no lock of the
+  server's. The message authorizer runs for an incoming message on the
+  connection's dispatcher goroutine (one at a time: while it runs, the
+  connection's next incoming message waits, outgoing calls do not), with
+  the connection's context, and for an outgoing one on the caller's
+  goroutine with the caller's context; it holds no lock either. It may
+  call `Close` or `Shutdown` on its peer; the message is then refused.
+- Every decision is reported to `WithDecisionObserver` (`ocpp.Decision`)
+  and logged ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)).
+
+To end a grant: close the session (`Server.Station(id).Close()`); the
+station must then be admitted again. A message authorizer that consults
+state the application changes (a revoked station) applies the change from
+the next message on.
 
 ### Deployment
 

@@ -168,7 +168,7 @@ func Ptr[T any](v T) *T // for optional fields
 ```go
 type State uint8     // Disconnected, Connecting, Connected, Closed
 type Direction uint8 // Outgoing, Incoming
-type ConnInfo struct{ StationID string; Version Version; Role Role; SessionID string; Compression bool }
+type ConnInfo struct{ StationID string; Version Version; Role Role; SessionID string; Compression bool; RemoteAddr string }
 type CallInfo struct{ ConnInfo; Action, MessageID string; Direction Direction }
 
 type Interceptor func(ctx context.Context, info CallInfo, next func(context.Context) error) error
@@ -176,7 +176,70 @@ type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 type Metrics interface { /* OnConnect, OnConnectFailed, OnDisconnect, OnReconnectAttempt,
                             OnCallDone, OnCallHandled, OnProtocolError: see OBSERVABILITY.md */ }
 type NopMetrics struct{} // embed it
+
+type DecisionOutcome uint8 // DecisionAllowed, DecisionRefused, DecisionFailed, DecisionEnded
+func (o DecisionOutcome) String() string
+type Decision struct {
+    Info     CallInfo // the connection and the message; for a connection decision, StationID and RemoteAddr only
+    Send     bool
+    Outcome  DecisionOutcome
+    Err      error // nil when allowed
+    Duration time.Duration
+}
+type DecisionObserver func(Decision)
 ```
+
+How each `ConnInfo` field was established: `StationID` is what the station
+claims in the URL, checked against a credential only as far as the
+server's `Authenticator` checks it (`BasicAuth` and `CertificateAuth` do;
+`WithoutAuthentication` does not), and the client's own identity on the
+client. `RemoteAddr` is the network address of the station's HTTP request
+on the server (a proxy's behind one), empty on the client. `SessionID` is
+random per connection on both ends, the key that joins a connection's
+facts; empty before the handshake completes. The callbacks are recovered
+when they panic, and a `Decision` reports the stage "decided" and no later
+one ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)).
+
+### Decision points
+
+```go
+type MessageRequest struct {
+    CallInfo                // connection, action, message ID, Direction (Incoming or Outgoing)
+    Send    bool            // a SEND (2.1)
+    Payload json.RawMessage // a copy: changing it changes nothing
+    Peer    Peer            // *server.Session or *client.Client
+}
+type MessageAuthorizer interface {
+    AuthorizeMessage(ctx context.Context, r MessageRequest) error
+}
+type MessageAuthorizerFunc func(ctx context.Context, r MessageRequest) error
+func (f MessageAuthorizerFunc) AuthorizeMessage(ctx context.Context, r MessageRequest) error
+
+var ErrNotAuthorized error // a refused outgoing message; wrapped in OnCallHandled's error for a refused incoming one
+var ErrDecisionEnded error // a decision that allowed after the event that ends it
+```
+
+`server.WithMessageAuthorizer` and `client.WithMessageAuthorizer` set the
+decision point for messages: one function that is asked about every CALL
+and SEND the peer sends, before its handler, and every one this end sends,
+before it is sent. Nil allows; an error refuses. It is supplemental: what
+it allows is still validated, checked for its direction and handled as
+without it, so it can only refuse more. How it refuses, as OCPP-J
+defines it:
+
+| Message | Refusal |
+|---|---|
+| Incoming CALL | CALLERROR: the code of a `*CallError` the authorizer returned (with its description and details) when the version defines it, otherwise `SecurityError` with no description; the error text stays local; the handler does not run |
+| Incoming SEND (2.1) | dropped: a SEND has no answer; the handler does not run |
+| Outgoing CALL or SEND | not sent; `Call` or `Send` returns an error wrapping `ErrNotAuthorized` and the authorizer's |
+| Any, when the authorizer panics or calls `runtime.Goexit` | refused: an incoming CALL with `InternalError` (the connection goes on), an outgoing one with `ErrNotAuthorized` and `ErrHandlerPanic` |
+| Incoming, allowed after the connection ended | refused with `ErrDecisionEnded`; the handler does not run |
+
+Where it runs and what waits, its context, what it grants and how a
+request in flight behaves when it calls `Close` or `Shutdown` are in the
+doc comment of `MessageAuthorizer` and in
+[SECURITY.md](SECURITY.md#decision-points). The server's admission decision
+point is its `Authenticator` ([API_SERVER.md](API_SERVER.md#authentication)).
 
 ### Errors
 
@@ -190,8 +253,9 @@ func (e *CloseError) Normal() bool // 1000 or 1001: closed on purpose
 The sentinels (`ErrClosed`, `ErrNotConnected`, `ErrConnectFailed`,
 `ErrConnectionLost`, `ErrTimeout`, `ErrBusy`, `ErrWrongDirection`,
 `ErrUnsupportedVersion`, `ErrProtocol`, `ErrInvalidOption`,
-`ErrHandlerPanic`, `ErrUnexpectedResponse`, `ErrInvalidMessage`) are
-described in [ERRORS.md](ERRORS.md).
+`ErrHandlerPanic`, `ErrUnexpectedResponse`, `ErrInvalidMessage`,
+`ErrNotAuthorized`, `ErrDecisionEnded`) are described in
+[ERRORS.md](ERRORS.md).
 
 ## Packages ocpp16, ocpp201 and ocpp21
 
@@ -360,19 +424,33 @@ fields into `ocpp201.CertificateHashDataType` and its siblings.
 - Handlers of one connection run one at a time, in arrival order, on a
   goroutine of their own. Handlers of different connections run
   concurrently.
-- Callbacks (metrics, frame observers, state handlers, session handlers)
-  run synchronously. They must not block, and must not call `Close`.
-- What happens when application code does not return normally, by where it
-  runs. On a connection's goroutines, recovered and logged with its stack,
-  and the connection goes on: handlers and handler interceptors (the CALL
-  is answered with `InternalError`, `OnCallHandled` gets
-  `ErrHandlerPanic`), functions registered with `AfterResponse` (the next
-  one runs), and the server's onConnect. Not recovered by the library, so
-  they must return: metrics callbacks, frame observers and the client's
-  state handler. On the goroutine of a station's HTTP request, where the
-  HTTP server recovers it: an `Authenticator` (the station is not admitted)
-  and the server's onDisconnect. On the caller's own goroutine, where it
-  reaches the caller: a call interceptor.
+- Callbacks (metrics, frame observers, decision observers, state
+  handlers, session handlers) run synchronously. They must not block, and
+  must not call `Close`.
+- What happens when application code does not return normally (a panic,
+  or `runtime.Goexit`, which `recover` does not see), by where it runs:
+  - On a connection's dispatcher, recovered and logged with its stack, and
+    the connection goes on: message authorizers, handlers and handler
+    interceptors (the CALL is answered with `InternalError`,
+    `OnCallHandled` gets `ErrHandlerPanic`; after a `Goexit` a new
+    dispatcher goroutine takes the next message), and functions registered
+    with `AfterResponse` (the next one runs, after a `Goexit` on a new
+    goroutine).
+  - Observations (metrics callbacks, frame observers, decision observers,
+    the client's state handler): a panic is recovered and logged, and what
+    the library was doing goes on unchanged. A `Goexit` in one on a
+    connection's reader, writer or pinger closes that connection as lost
+    (`ErrHandlerPanic`); the state handler must not call it, since the
+    client's lock is held.
+  - On the goroutine of a station's HTTP request: the `Authenticator` is
+    recovered by the server and the station refused (HTTP 500 for a panic;
+    after a `Goexit` the HTTP server closes the connection), and so is the
+    onConnect of `WithSessionHandler` (the session goes on, and is removed
+    when it ends). The server's onDisconnect is not recovered by the server;
+    the HTTP server does that, and the session is already removed.
+  - On the caller's own goroutine, where it reaches the caller: a call
+    interceptor, and a message authorizer deciding an outgoing message is
+    recovered and refuses.
 - `Close` of a `Client`, a `Server` and a `Session` is safe to call more
   than once and from multiple goroutines; what each waits for is in
   [API_CLIENT.md](API_CLIENT.md#methods) and
