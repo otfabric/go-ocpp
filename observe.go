@@ -56,14 +56,34 @@ func (d Direction) String() string {
 }
 
 // ConnInfo identifies a connection in callbacks.
+//
+// How each field was established: StationID is the identity the station
+// claims, the last path segment of the URL. On the server it is checked
+// against a credential only as far as the configured Authenticator checks
+// it (server.BasicAuth binds it to the Basic user name and password,
+// server.CertificateAuth to the CommonName of a verified client
+// certificate); with server.WithoutAuthentication it stays claimed. On the
+// client it is the client's own identity. RemoteAddr is a network address.
+// SessionID is the library's.
 type ConnInfo struct {
 	StationID string
 	Version   Version // zero before the handshake completes
 	Role      Role    // the local role
-	SessionID string  // random, unique per connection; for correlating logs
+	// SessionID is random and unique per connection, on both ends: the key
+	// that joins the facts of one connection (its decisions, its calls and
+	// its end). A client gets a new one for each connection it opens. It is
+	// empty before the handshake completes (OnConnectFailed,
+	// OnReconnectAttempt, a decision about a connection). It is never a
+	// good metric label: it has one value per connection.
+	SessionID string
 	// Compression is true when the handshake negotiated permessage-deflate
 	// (RFC 7692); false before the handshake completes.
 	Compression bool
+	// RemoteAddr is, on the server, the network address of the station's
+	// HTTP request (http.Request.RemoteAddr: a proxy's address when the
+	// station connects through one), also for a refused connection. It is
+	// empty on the client.
+	RemoteAddr string
 }
 
 // CallInfo describes one CALL, for interceptors.
@@ -78,7 +98,12 @@ type CallInfo struct {
 // WithCallInterceptor) or the handling of an incoming one
 // (WithHandlerInterceptor). It must call next exactly once, with ctx or a
 // context derived from it, and return its error or an error of its own.
-// This is where tracing spans start and end.
+// This is where tracing spans start and end. An interceptor is not a
+// decision point: to refuse messages, use WithMessageAuthorizer, which runs
+// before the interceptors. (A handler interceptor that returns without
+// calling next answers with its error as a handler would, and a call
+// interceptor that does so sends nothing; neither is reported as a
+// decision.)
 //
 // A handler interceptor runs on the connection's dispatcher goroutine,
 // around the handler of an incoming CALL or SEND. When it does not return
@@ -92,20 +117,29 @@ type Interceptor func(ctx context.Context, info CallInfo, next func(context.Cont
 // FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It
 // runs synchronously on the connection's reader or writer, so it must not
 // block, and it must not retain or modify frame, which is borrowed for the
-// call. It must not call Close, and it must return normally: it is not
-// recovered.
+// call. It must not call Close. One that panics is recovered and logged,
+// and the connection goes on; one that calls runtime.Goexit ends the
+// reader or writer it runs on, and the connection is closed as lost, with
+// an error wrapping ErrHandlerPanic.
 type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 
 // Metrics receives events for metrics. Callbacks are synchronous and must
 // be safe for concurrent use and must not block. They run on the goroutine
 // where the event happens: the connection's reader or dispatcher, the
 // goroutine of a Call, Send, Connect or Close, the client's supervisor, or
-// the HTTP request of a station's handshake. They must not call Close, and
-// must return normally: they are not recovered.
+// the HTTP request of a station's handshake. They must not call Close. A
+// callback that panics is recovered and logged with its stack, and what the
+// library was doing goes on as if it had returned: a callback cannot change
+// an outcome. One that calls runtime.Goexit on a connection's goroutine
+// closes that connection as lost (ErrHandlerPanic); on another goroutine it
+// ends that goroutine, as Go does.
 //
 // Every callback gets the station identity in ConnInfo. Whether it becomes
 // a metric label is the implementation's choice; labelling by station gives
-// one series per station.
+// one series per station. The callbacks carry the connection
+// (ConnInfo.SessionID) but not the message ID: they are for counts and
+// durations. The facts of one message, keyed by its message ID, are its
+// Decision (WithDecisionObserver) and the CallInfo the interceptors get.
 //
 // Embed NopMetrics so that an implementation keeps compiling when callbacks
 // are added.
@@ -113,7 +147,12 @@ type Metrics interface {
 	// OnConnect is called when a connection opens.
 	OnConnect(info ConnInfo)
 	// OnConnectFailed is called when a client's dial or a server's
-	// handshake fails. info.Version is zero.
+	// handshake fails. On the client info.Version is zero; on the server it
+	// is the version chosen from the station's offer once that is decided
+	// (zero when the station offered none the server has a handler for),
+	// and info.StationID and info.RemoteAddr are the station's claim and
+	// address. The server's err wraps the sentinel of the step that refused
+	// (server.ErrInvalidIdentity and the others).
 	OnConnectFailed(info ConnInfo, err error)
 	// OnDisconnect is called when an open connection ends; err is nil after
 	// a local Close.
@@ -132,8 +171,15 @@ type Metrics interface {
 	// version, or with a request that cannot be marshalled. An outgoing
 	// SEND (OCPP 2.1) is reported when it is queued.
 	OnCallDone(info ConnInfo, action string, d time.Duration, err error)
-	// OnCallHandled is called when an incoming CALL has been answered, with
-	// the handler's duration and its error.
+	// OnCallHandled is called once for every incoming CALL that is
+	// dispatched, when its answer is decided: after its handler returned
+	// (or after a MessageAuthorizer refused it, with an error wrapping
+	// ErrNotAuthorized, or when the handler or the authorizer did not
+	// return normally, with ErrHandlerPanic), and before the answer is
+	// queued and written: it does not say that the peer received it. d runs
+	// from the start of the dispatch, the decision included. It is also
+	// called for every incoming SEND (2.1) dispatched, once its handler
+	// returned or it was refused.
 	OnCallHandled(info ConnInfo, action string, d time.Duration, err error)
 	// OnProtocolError is called for a frame that violates OCPP-J, and for a
 	// response that matches no pending CALL (late or unknown).

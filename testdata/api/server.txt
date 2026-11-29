@@ -41,6 +41,7 @@ func CertificateAuth() Authenticator
 func New(opts ...Option) (*Server, error)
 func WithAuthenticator(a Authenticator) Option
 func WithCallInterceptor(i ocpp.Interceptor) Option
+func WithDecisionObserver(f ocpp.DecisionObserver) Option
 func WithFrameObserver(f ocpp.FrameObserver) Option
 func WithHandler(v ocpp.Version, d ocpp.Dispatcher) Option
 func WithHandlerInterceptor(i ocpp.Interceptor) Option
@@ -51,6 +52,7 @@ func WithMaxBadMessages(n int) Option
 func WithMaxMessageSize(n int) Option
 func WithMaxQueuedCalls(n int) Option
 func WithMaxStations(n int) Option
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option
 func WithMetrics(m ocpp.Metrics) Option
 func WithOriginPatterns(patterns ...string) Option
 func WithPingInterval(d time.Duration) Option
@@ -69,6 +71,11 @@ type Secret string
 type Server struct { }
 type Session struct { }
 type StatusError struct { Code int Err error }
+var ErrAlreadyConnected
+var ErrInvalidIdentity
+var ErrNotAuthenticated
+var ErrOriginRefused
 var ErrReplaced
+var ErrStationLimit
 var ErrUnauthorized
 var ErrUnknownStation

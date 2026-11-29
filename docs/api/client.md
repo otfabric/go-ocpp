@@ -212,13 +212,21 @@ func WithCompression() Option
 
 WithCompression offers WebSocket compression (RFC 7692 permessage-deflate) in the handshake. OCPP 2.x makes it optional for a charging station and recommends it, to reduce mobile data; a CSMS must support it. The message size limit applies after decompression.
 
+#### func WithDecisionObserver
+
+```go
+func WithDecisionObserver(f ocpp.DecisionObserver) Option
+```
+
+WithDecisionObserver sets the function that receives every decision of the message authorizer (ocpp.Decision, ocpp.DecisionObserver). It is called synchronously and must return at once; one that panics is recovered and logged.
+
 #### func WithFrameObserver
 
 ```go
 func WithFrameObserver(f ocpp.FrameObserver) Option
 ```
 
-WithFrameObserver sees every frame sent and received.
+WithFrameObserver sees every frame sent and received. One that panics is recovered and logged (ocpp.FrameObserver).
 
 #### func WithHTTPClient
 
@@ -308,13 +316,21 @@ func WithMaxQueuedCalls(n int) Option
 
 WithMaxQueuedCalls sets how many calls may wait for the outgoing slot before Call fails with ErrBusy.
 
+#### func WithMessageAuthorizer
+
+```go
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option
+```
+
+WithMessageAuthorizer sets the decision point for messages: it is asked about every CALL and SEND the CSMS sends, before its handler, and every CALL and SEND the client sends, before it is sent (ocpp.MessageAuthorizer says what it is given, what it holds and how it refuses). A station uses it to refuse, in one place, what its CSMS may not ask of it, and what its own components may not send. The CSMS is the one at the URL the client dialled: with wss:// its certificate was verified by the client's TLS configuration; with ws:// nothing about it is verified. Without it every message goes on as the protocol says. A nil MessageAuthorizer, or a nil MessageAuthorizerFunc, makes New fail.
+
 #### func WithMetrics
 
 ```go
 func WithMetrics(m ocpp.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks.
+WithMetrics sets the metrics callbacks. A callback that panics is recovered and logged with its stack (ocpp.Metrics).
 
 #### func WithPingInterval
 
@@ -348,7 +364,7 @@ WithResponseTimeout sets how long a CALL waits for its response.
 func WithStateHandler(f func(state ocpp.State, err error)) Option
 ```
 
-WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is called synchronously and in order, with the client's lock held, on the goroutine that changes the state: the one that calls Connect or Close, or the client's supervisor. It may read State, Version and ID, but must not block, must not call Close, Connect or Call, and must return normally: it is not recovered.
+WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is called synchronously and in order, with the client's lock held, on the goroutine that changes the state: the one that calls Connect or Close, or the client's supervisor. It may read State, Version, ID and Err, but must not block and must not call Close, Connect or Call. One that panics is recovered and logged with its stack, and the state change goes on. It must not call runtime.Goexit: the client's lock would stay held.
 
 #### func WithTLS
 

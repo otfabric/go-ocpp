@@ -61,6 +61,9 @@ type options struct {
 	callInterceptor    ocpp.Interceptor
 	handlerInterceptor ocpp.Interceptor
 	frameObserver      ocpp.FrameObserver
+	authorizer         ocpp.MessageAuthorizer
+	authorizerSet      bool
+	decisionObserver   ocpp.DecisionObserver
 }
 
 // WithHandler sets the dispatcher for stations' CALLs on connections of
@@ -78,7 +81,8 @@ func WithHandler(v ocpp.Version, d ocpp.Dispatcher) Option {
 
 // WithAuthenticator sets the authenticator, which decides about every
 // connection before the WebSocket upgrade. A server needs one, or
-// WithoutAuthentication.
+// WithoutAuthentication. A nil Authenticator, or a nil AuthenticatorFunc,
+// makes New fail.
 func WithAuthenticator(a Authenticator) Option { return func(o *options) { o.auth = a } }
 
 // WithoutAuthentication accepts every station identity without
@@ -117,7 +121,8 @@ func WithTLS(cfg *tls.Config) Option { return func(o *options) { o.tlsConfig = c
 // WithLogger sets the logger. Without it nothing is logged.
 func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
 
-// WithMetrics sets the metrics callbacks.
+// WithMetrics sets the metrics callbacks. A callback that panics is
+// recovered and logged with its stack (ocpp.Metrics).
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
 // WithHandshakeTimeout bounds reading the HTTP request headers when the
@@ -195,7 +200,27 @@ func WithHandlerInterceptor(i ocpp.Interceptor) Option {
 	return func(o *options) { o.handlerInterceptor = i }
 }
 
-// WithFrameObserver sees every frame sent and received.
+// WithFrameObserver sees every frame sent and received. One that panics is
+// recovered and logged (ocpp.FrameObserver).
 func WithFrameObserver(f ocpp.FrameObserver) Option {
 	return func(o *options) { o.frameObserver = f }
+}
+
+// WithMessageAuthorizer sets the decision point for messages: it is asked
+// about every CALL and SEND a station sends, before its handler, and every
+// CALL and SEND the server sends, before it is sent (ocpp.MessageAuthorizer
+// says what it is given, what it holds and how it refuses). Without it every
+// message goes on as the protocol says. A nil MessageAuthorizer, or a nil
+// MessageAuthorizerFunc, makes New fail.
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option {
+	return func(o *options) { o.authorizer, o.authorizerSet = a, true }
+}
+
+// WithDecisionObserver sets the function that receives every decision of
+// the server's decision points: the Authenticator's about each connection
+// it is asked about, and the message authorizer's about each message
+// (ocpp.Decision, ocpp.DecisionObserver). It is called synchronously and
+// must return at once; one that panics is recovered and logged.
+func WithDecisionObserver(f ocpp.DecisionObserver) Option {
+	return func(o *options) { o.decisionObserver = f }
 }

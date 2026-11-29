@@ -23,6 +23,7 @@ import (
 
 	"github.com/otfabric/go-ocpp"
 	"github.com/otfabric/go-ocpp/internal/engine"
+	"github.com/otfabric/go-ocpp/internal/hooks"
 	"github.com/otfabric/go-ocpp/internal/transport"
 	"github.com/otfabric/go-ocpp/ocppj"
 )
@@ -135,8 +136,10 @@ func New(rawURL string, opts ...Option) (*Client, error) {
 	if math.IsNaN(o.incomingRate) || math.IsInf(o.incomingRate, 0) {
 		return nil, fmt.Errorf("%w: the incoming rate limit must be a finite number", ocpp.ErrInvalidOption)
 	}
-	if o.metrics == nil {
-		o.metrics = ocpp.NopMetrics{}
+	if o.authorizerSet {
+		if f, ok := o.authorizer.(ocpp.MessageAuthorizerFunc); o.authorizer == nil || (ok && f == nil) {
+			return nil, fmt.Errorf("%w: WithMessageAuthorizer with a nil authorizer", ocpp.ErrInvalidOption)
+		}
 	}
 	if r := o.reconnect; r != nil {
 		if err := r.check(); err != nil {
@@ -149,6 +152,14 @@ func New(rawURL string, opts ...Option) (*Client, error) {
 	}
 	log = log.With("component", "ocpp.client")
 	o.logger = log // the engine's entries carry the component too
+	// Observations that panic are recovered where they are called: they
+	// cannot change what the client does next (internal/hooks).
+	o.metrics = hooks.Metrics(o.metrics, log)
+	o.frameObserver = hooks.FrameObserver(o.frameObserver, log)
+	o.decisionObserver = hooks.DecisionObserver(o.decisionObserver, log)
+	if d, ok := o.handlers[ocpp.V21]; ok {
+		hooks.CheckSendDispatcher(d, log)
+	}
 	c := &Client{url: rawURL, id: id, o: o, log: log.With("station_id", id), header: http.Header{},
 		closeCh: make(chan struct{}), changed: make(chan struct{}), doneCh: make(chan struct{})}
 	for _, h := range o.headers {
@@ -430,6 +441,9 @@ func (c *Client) dial(ctx context.Context) (*engine.Endpoint, ocpp.Version, erro
 	}
 	info := c.info(v)
 	info.Compression = conn.Compression()
+	// A key of its own for every connection, so that its facts can be
+	// joined (ConnInfo.SessionID).
+	info.SessionID = engine.NewUUID()
 	ep := engine.New(conn, engine.Config{
 		Info:               info,
 		Peer:               c,
@@ -447,6 +461,8 @@ func (c *Client) dial(ctx context.Context) (*engine.Endpoint, ocpp.Version, erro
 		CallInterceptor:    c.o.callInterceptor,
 		HandlerInterceptor: c.o.handlerInterceptor,
 		FrameObserver:      c.o.frameObserver,
+		Authorizer:         c.o.authorizer,
+		DecisionObserver:   c.o.decisionObserver,
 	})
 	return ep, v, nil
 }
@@ -577,8 +593,8 @@ func (c *Client) setStateLocked(s ocpp.State, err error) {
 	c.stateErr = err
 	close(c.changed)
 	c.changed = make(chan struct{})
-	if c.o.stateHandler != nil {
-		c.o.stateHandler(s, err)
+	if h := c.o.stateHandler; h != nil {
+		hooks.Call(c.log, "state handler", func() { h(s, err) })
 	}
 }
 

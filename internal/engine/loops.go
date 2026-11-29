@@ -158,26 +158,44 @@ func (e *Endpoint) pingLoop() {
 }
 
 func (e *Endpoint) writeLoop() {
+	// held is a CALL taken off its queue in the same moment as a result
+	// arrived: it is written after the result.
+	var held *outCall
 	for {
 		// Results of incoming CALLs go before new outgoing CALLs.
 		var data []byte
 		select {
 		case data = <-e.results:
 		default:
-			select {
-			case data = <-e.results:
-			case c := <-e.calls:
-				if !e.take(c.p) {
-					// The call ended (timed out, or its context ended) before
-					// its frame was taken: its caller has been told it failed,
-					// so the CALL is not sent.
-					e.unwritten.Add(-1)
-					continue
+			c := held
+			held = nil
+			if c == nil {
+				select {
+				case data = <-e.results:
+				case got := <-e.calls:
+					c = &got
+				case data = <-e.sends:
+				case <-e.ctx.Done():
+					return
 				}
-				data = c.data
-			case data = <-e.sends:
-			case <-e.ctx.Done():
-				return
+			}
+			if c != nil {
+				// A result queued while the select above was entered (an
+				// AfterResponse function sends its CALL right after its
+				// handler's result is queued) still goes first.
+				select {
+				case data = <-e.results:
+					held = c
+				default:
+					if !e.take(c.p) {
+						// The call ended (timed out, or its context ended)
+						// before its frame was taken: its caller has been told
+						// it failed, so the CALL is not sent.
+						e.unwritten.Add(-1)
+						continue
+					}
+					data = c.data
+				}
 			}
 		}
 		ctx, cancel := context.WithTimeout(e.ctx, e.cfg.WriteTimeout)
@@ -217,14 +235,15 @@ func (e *Endpoint) dispatchLoop() {
 			if e.limiter != nil && !e.limiter.wait(e.ctx) {
 				// Ended while waiting: deliver this SEND and those queued.
 				if f.Type == ocppj.Send {
-					e.inHandler.Store(true)
-					e.handleSend(context.WithoutCancel(e.ctx), f)
-					e.inHandler.Store(false)
+					e.dispatch(context.WithoutCancel(e.ctx), f, false)
+				} else {
+					e.handling.Add(-1)
 				}
-				e.handling.Add(-1)
 				e.deliverReceivedSends()
 				return
 			}
+			// Counted before draining is checked, so that a Drain that
+			// begins after the check sees this message as started (Idle).
 			e.active.Add(1)
 			if e.draining.Load() || e.ctx.Err() != nil {
 				// A CALL that has not started is not answered any more, while
@@ -235,27 +254,39 @@ func (e *Endpoint) dispatchLoop() {
 				// does not cancel, as for the SENDs delivered after the end.
 				e.active.Add(-1)
 				if f.Type == ocppj.Send {
-					e.inHandler.Store(true)
-					e.handleSend(context.WithoutCancel(e.ctx), f)
-					e.inHandler.Store(false)
+					e.dispatch(context.WithoutCancel(e.ctx), f, false)
+				} else {
+					e.handling.Add(-1)
 				}
-				e.handling.Add(-1)
 				continue
 			}
-			e.inHandler.Store(true)
-			if f.Type == ocppj.Send {
-				e.handleSend(e.ctx, f)
-			} else {
-				e.handle(f)
-			}
-			e.inHandler.Store(false)
-			e.active.Add(-1)
-			e.handling.Add(-1)
+			e.dispatch(e.ctx, f, true)
 		case <-e.ctx.Done():
 			e.deliverReceivedSends()
 			return
 		}
 	}
+}
+
+// dispatch decides and handles one incoming CALL or SEND on the dispatcher
+// goroutine, and keeps the counts that Idle and Close read. They are kept
+// by deferred code, so that they stay right when application code calls
+// runtime.Goexit (runDispatcher). counted says whether f counts as active
+// (started before a drain).
+func (e *Endpoint) dispatch(ctx context.Context, f ocppj.Frame, counted bool) {
+	e.inHandler.Store(true)
+	defer func() {
+		e.inHandler.Store(false)
+		if counted {
+			e.active.Add(-1)
+		}
+		e.handling.Add(-1)
+	}()
+	if f.Type == ocppj.Send {
+		e.handleSend(ctx, f)
+		return
+	}
+	e.handle(f)
 }
 
 // deliverReceivedSends handles the SENDs that were received in full before the
@@ -269,22 +300,45 @@ func (e *Endpoint) deliverReceivedSends() {
 		select {
 		case f := <-e.incoming:
 			if f.Type == ocppj.Send {
-				e.inHandler.Store(true)
-				e.handleSend(ctx, f)
-				e.inHandler.Store(false)
+				e.dispatch(ctx, f, false)
+			} else {
+				e.handling.Add(-1)
 			}
-			e.handling.Add(-1)
 		default:
 			return
 		}
 	}
 }
 
+// errExited is the error of application code on the dispatcher that
+// called runtime.Goexit.
+var errExited = fmt.Errorf("%w: runtime.Goexit", ocpp.ErrHandlerPanic)
+
 // handleSend runs the dispatcher for one incoming SEND (2.1). A SEND is
 // never answered (2.1 Part 4 §4.2.4): errors are logged and counted only.
 func (e *Endpoint) handleSend(ctx context.Context, f ocppj.Frame) {
 	start := time.Now()
 	info := ocpp.CallInfo{ConnInfo: e.cfg.Info, Action: f.Action, MessageID: f.ID, Direction: ocpp.Incoming}
+	var err error
+	returned := false
+	defer func() {
+		if !returned {
+			// The authorizer, the handler or the interceptor called
+			// runtime.Goexit: report it as a panic would be.
+			e.log.Error("handler did not return normally (runtime.Goexit)", "action", f.Action, "message_id", f.ID)
+			err = errExited
+		}
+		e.cfg.Metrics.OnCallHandled(e.cfg.Info, f.Action, time.Since(start), err)
+		if err != nil {
+			e.log.Warn("SEND not processed", "action", f.Action, "message_id", f.ID, "error", err)
+			return
+		}
+		e.log.Debug("SEND handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+	}()
+	if err = e.authorizeIncoming(ctx, info, f); err != nil {
+		returned = true
+		return
+	}
 	run := func(ctx context.Context) (err error) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -297,26 +351,43 @@ func (e *Endpoint) handleSend(ctx context.Context, f ocppj.Frame) {
 		}
 		return sd.DispatchSend(ctx, e.cfg.Peer, f.Action, f.Payload)
 	}
-	var err error
 	if e.cfg.HandlerInterceptor != nil {
 		err = e.intercept(ctx, info, f, run)
 	} else {
 		err = run(ctx)
 	}
-	e.cfg.Metrics.OnCallHandled(e.cfg.Info, f.Action, time.Since(start), err)
-	if err != nil {
-		e.log.Warn("SEND not processed", "action", f.Action, "message_id", f.ID, "error", err)
-		return
-	}
-	e.log.Debug("SEND handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+	returned = true
 }
 
-// handle runs the dispatcher for one incoming CALL and sends its answer.
+// handle decides and runs the dispatcher for one incoming CALL, and sends
+// its answer.
 func (e *Endpoint) handle(f ocppj.Frame) {
 	start := time.Now()
 	info := ocpp.CallInfo{ConnInfo: e.cfg.Info, Action: f.Action, MessageID: f.ID, Direction: ocpp.Incoming}
 	hctx, afterList := after.With(e.ctx)
 	var result json.RawMessage
+	var err error
+	returned := false
+	// The answer is decided and queued by deferred code, so that a CALL is
+	// answered also when the authorizer, the handler or the interceptor
+	// calls runtime.Goexit; runDispatcher then goes on with the next one.
+	defer func() {
+		if !returned {
+			e.log.Error("handler did not return normally (runtime.Goexit)", "action", f.Action, "message_id", f.ID)
+			result, err = nil, errExited
+		}
+		e.answer(f, start, result, err)
+		// Functions registered with ocpp.AfterResponse run once the result
+		// is queued: the writer sends queued results before new CALLs, so
+		// what they send goes out after the response.
+		if fs := afterList.Take(); len(fs) > 0 {
+			go e.runAfter(f, fs)
+		}
+	}()
+	if err = e.authorizeIncoming(e.ctx, info, f); err != nil {
+		returned = true
+		return
+	}
 	run := func(ctx context.Context) (err error) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -329,20 +400,17 @@ func (e *Endpoint) handle(f ocppj.Frame) {
 		result, err = e.cfg.Dispatcher.Dispatch(ctx, e.cfg.Peer, f.Action, f.Payload)
 		return err
 	}
-	var err error
 	if e.cfg.HandlerInterceptor != nil {
 		err = e.intercept(hctx, info, f, run)
 	} else {
 		err = run(hctx)
 	}
-	// Functions registered with ocpp.AfterResponse run once the result is
-	// queued: the writer sends queued results before new CALLs, so what
-	// they send goes out after the response.
-	defer func() {
-		if fs := afterList.Take(); len(fs) > 0 {
-			go e.runAfter(f, fs)
-		}
-	}()
+	returned = true
+}
+
+// answer reports the end of the incoming CALL f and queues its answer: the
+// handler's result, or a CALLERROR for err.
+func (e *Endpoint) answer(f ocppj.Frame, start time.Time, result json.RawMessage, err error) {
 	if err == nil && !isObject(result) {
 		err = errors.New("handler returned no response object")
 	}
@@ -387,15 +455,25 @@ func (e *Endpoint) intercept(ctx context.Context, info ocpp.CallInfo, f ocppj.Fr
 // application code: one that does not return normally is recovered, logged
 // with its stack, and the next one runs. Neither Done nor Close waits for
 // this goroutine (see Done).
+//
+// A function that calls runtime.Goexit ends this goroutine; the functions
+// registered after it then run on a new one, in order.
 func (e *Endpoint) runAfter(f ocppj.Frame, fs []func()) {
-	for _, fn := range fs {
+	for i, fn := range fs {
 		func() {
+			returned := false
 			defer func() {
 				if r := recover(); r != nil {
 					_ = e.recoveredFrom("function registered with AfterResponse did not return normally", f, r)
+				} else if !returned {
+					e.log.Error("function registered with AfterResponse did not return normally (runtime.Goexit)", "action", f.Action, "message_id", f.ID)
+					if rest := fs[i+1:]; len(rest) > 0 {
+						go e.runAfter(f, rest)
+					}
 				}
 			}()
 			fn()
+			returned = true
 		}()
 	}
 }
@@ -430,7 +508,8 @@ func (e *Endpoint) limit(desc string) string {
 }
 
 // errorCode chooses the CALLERROR code for a handler error. Only a
-// *ocpp.CallError with a code the version defines is sent as is.
+// *ocpp.CallError with a code the version defines is sent as is. A refusal
+// of the message authorizer without one is a SecurityError.
 func (e *Endpoint) errorCode(err error, f ocppj.Frame) ocpp.ErrorCode {
 	if ce, ok := errors.AsType[*ocpp.CallError](err); ok {
 		if ocppj.ValidErrorCode(e.cfg.Info.Version, ce.Code) {
@@ -442,6 +521,9 @@ func (e *Endpoint) errorCode(err error, f ocppj.Frame) ocpp.ErrorCode {
 		e.log.Error("handler returned an error code the version does not define; sent InternalError",
 			"action", f.Action, "message_id", f.ID, "error_code", string(ce.Code))
 		return ocpp.InternalError
+	}
+	if errors.Is(err, ocpp.ErrNotAuthorized) && !errors.Is(err, ocpp.ErrHandlerPanic) {
+		return ocpp.SecurityError
 	}
 	e.log.Error("handler failed; sent InternalError", "action", f.Action, "message_id", f.ID, "error", err)
 	return ocpp.InternalError

@@ -123,19 +123,24 @@ For each upgrade request, in this order:
 
 | Step | Refusal |
 |---|---|
-| Identity: the last path segment, percent-decoded | none or empty: HTTP 404 |
-| Version: the first subprotocol of the station's offer that has a handler | (decided here, refused below) |
-| 2.x identity rules: identifierString, at most 48 characters, no ":" (2.x Part 4 §3.1.1) | HTTP 400 |
-| Authentication (`Authenticator`) | `ErrUnknownStation`: HTTP 404; a `*StatusError`: its code; any other error: HTTP 401 with `WWW-Authenticate` |
-| No subprotocol in common | the handshake completes without a subprotocol and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2) |
-| Shutting down | HTTP 503 |
-| Same identity connected, `RejectNew` | HTTP 409 |
-| `WithMaxStations` reached | HTTP 503 |
-| Origin header of another host (browsers), unless `WithOriginPatterns` | HTTP 403 |
-| WebSocket upgrade, compression accepted when offered | — |
+| Step | Refusal | `OnConnectFailed` error wraps |
+|---|---|---|
+| Identity: the last path segment, percent-decoded | none or empty: HTTP 404 | `ErrInvalidIdentity` |
+| Version: the first subprotocol of the station's offer that has a handler | (decided here, refused below) | |
+| 2.x identity rules: identifierString, at most 48 characters, no ":" (2.x Part 4 §3.1.1) | HTTP 400 | `ErrInvalidIdentity` |
+| Origin header of another host (browsers), unless `WithOriginPatterns` | HTTP 403 | `ErrOriginRefused` |
+| Authentication (`Authenticator`) | `ErrUnknownStation`: HTTP 404; a `*StatusError`: its code; any other error: HTTP 401 with `WWW-Authenticate`; a panic or `runtime.Goexit`: HTTP 500; an allow after the station's request ended or after `Shutdown` began: HTTP 503 | `ErrNotAuthenticated` and the authenticator's error (and `ocpp.ErrHandlerPanic`); `ocpp.ErrDecisionEnded` for the late allow |
+| No subprotocol in common | the handshake completes without a subprotocol and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2) | `ocpp.ErrUnsupportedVersion` |
+| Shutting down | HTTP 503 | `ocpp.ErrClosed` |
+| Same identity connected, `RejectNew` | HTTP 409 | `ErrAlreadyConnected` |
+| `WithMaxStations` reached | HTTP 503 | `ErrStationLimit` |
+| WebSocket upgrade, compression accepted when offered | — | the upgrade's error |
 
-Every refusal is logged at Warn and reported to
-`Metrics.OnConnectFailed`. With `ReplaceExisting` (the default) a station
+Every refusal is logged at Warn (a failed authenticator at Error, with
+its stack) and reported to `Metrics.OnConnectFailed` with the
+`ConnInfo` known at that step: `StationID` and `RemoteAddr` always (no
+`StationID` for a URL without one), `Version` once it is decided (the
+zero `Version` when the station offered no supported subprotocol). With `ReplaceExisting` (the default) a station
 that connects again replaces its session: the new one is registered first,
 then the old one closed with `ErrReplaced`.
 
@@ -175,6 +180,13 @@ func (e *StatusError) Unwrap() error
 
 var ErrUnknownStation error // an authenticator's error for an unknown identity: HTTP 404
 var ErrUnauthorized error   // BasicAuth's error for refused credentials: HTTP 401
+
+// What OnConnectFailed's error wraps, by the step that refused.
+var ErrInvalidIdentity error  // HTTP 404 (no identity) or 400 (not a 2.x identity)
+var ErrOriginRefused error    // HTTP 403
+var ErrNotAuthenticated error // the Authenticator refused or failed
+var ErrAlreadyConnected error // RejectNew: HTTP 409
+var ErrStationLimit error     // WithMaxStations: HTTP 503
 ```
 
 - `BasicAuth` requires the user name to equal the station identity and
@@ -187,10 +199,25 @@ var ErrUnauthorized error   // BasicAuth's error for refused credentials: HTTP 4
   ([ARCHITECTURE.md](ARCHITECTURE.md#implementation-choices)). For another
   mapping, a serial number in the CommonName for one, check
   `r.TLS.PeerCertificates[0]` in an `AuthenticatorFunc`.
-- An `Authenticator` runs on the goroutine of the station's HTTP request,
-  for several stations at once. The server does not recover it: when it
-  does not return normally, the HTTP server that runs the request does, and
-  the station is not admitted.
+- The `Authenticator` is the server's admission decision point, delegated:
+  the application decides who a station is, the library applies the
+  decision before the upgrade. It runs on the goroutine of the station's
+  HTTP request, for several stations at once, holding nothing of the
+  server's (no lock; the request counts toward neither `WithMaxStations`
+  nor a session), with the request's context, which ends when the station
+  leaves. `ConnectRequest` is the station's claim: `StationID` from the URL,
+  the Basic credentials, the TLS state and the request.
+- When it does not return normally it refuses: a panic is recovered, logged
+  at Error with its stack, and answered with HTTP 500; a `runtime.Goexit`
+  refuses the same way and ends the request's goroutine (the HTTP server
+  closes the connection). An allow returned after the station's request
+  ended, or after `Shutdown` or `Close` began, refuses with 503
+  (`ocpp.ErrDecisionEnded`). Each decision is reported to
+  `WithDecisionObserver` with `Info.StationID` and `Info.RemoteAddr`.
+- What it grants: one session for the identity, which lasts until the
+  connection ends. It is not asked again on that connection; to end a
+  grant, close the session (`Station(id).Close()`). A message authorizer
+  (`WithMessageAuthorizer`) decides per message on top of it.
 - `AnyOf` combines them for a CSMS with stations on several profiles. It
   answers 404 only when every authenticator says the station is unknown.
 - Handlers see how a station connected with `p.(*server.Session).TLS()`.
@@ -205,7 +232,7 @@ var ErrUnauthorized error   // BasicAuth's error for refused credentials: HTTP 4
 | `WithAuthenticator(a)` | required, or `WithoutAuthentication()` | Decides before the upgrade |
 | `WithoutAuthentication()` | — | Accepts every identity: closed networks and tests only |
 | `WithTLS(cfg)` | none | TLS for `ListenAndServe` and `Serve` (profiles 2 and 3; `ClientAuth`, `ClientCAs` for 3) |
-| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request. An onConnect that does not return normally is recovered and logged (Error), and the session goes on; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
+| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request. An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on, and is removed and reported when it ends; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
 | `WithReplacePolicy(p)` | `ReplaceExisting` | Or `RejectNew` (HTTP 409) |
 | `WithMaxStations(n)` | 10 000 | Simultaneous sessions; then HTTP 503 |
 | `WithOriginPatterns(p...)` | none | Hosts besides the server's own that a browser's Origin may name |
@@ -218,9 +245,11 @@ var ErrUnauthorized error   // BasicAuth's error for refused credentials: HTTP 4
 | `WithMaxBadMessages(n)` | off | Close a station's connection with 1008 after `n` malformed frames |
 | `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of a station's CALLs and SENDs a second; the rest wait (none is refused), and once 16 are queued reading waits too. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
 | `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.server` |
-| `WithMetrics(m)` | none | `ocpp.Metrics` |
-| `WithCallInterceptor(i)`, `WithHandlerInterceptor(i)` | none | Wrap outgoing and incoming calls (tracing). A handler interceptor runs on the session's dispatcher goroutine and is recovered like a handler when it does not return normally (`InternalError`, `ErrHandlerPanic`) |
-| `WithFrameObserver(f)` | none | Sees every frame of every station, raw and borrowed; must not block or keep the slice, and must return normally (it is not recovered) |
+| `WithMetrics(m)` | none | `ocpp.Metrics`; a method that panics is recovered and logged |
+| `WithCallInterceptor(i)`, `WithHandlerInterceptor(i)` | none | Wrap outgoing and incoming calls (tracing); not decision points. A handler interceptor runs on the session's dispatcher goroutine and is recovered like a handler when it does not return normally (`InternalError`, `ErrHandlerPanic`) |
+| `WithFrameObserver(f)` | none | Sees every frame of every station, raw and borrowed; must not block or keep the slice. A panic is recovered and logged; a `runtime.Goexit` closes that station's connection as lost |
+| `WithMessageAuthorizer(a)` | none (every message goes on) | Decision point for every CALL and SEND of a station, before its handler, and of the server, before it is sent ([API.md](API.md#decision-points)); nil makes `New` fail |
+| `WithDecisionObserver(f)` | none | Receives every decision of the `Authenticator` and the message authorizer (`ocpp.Decision`); recovered when it panics |
 
 ## Shutdown
 
@@ -266,11 +295,11 @@ The library itself needs no shared state, so instances are independent.
 
 | Method | Errors |
 |---|---|
-| `New` | `ocpp.ErrInvalidOption` |
+| `New` | `ocpp.ErrInvalidOption` (also for a nil `AuthenticatorFunc` or a nil message authorizer) |
 | `ListenAndServe`, `Serve` | `ocpp.ErrClosed` after `Shutdown` or `Close`; listener errors |
 | `Shutdown` | `ctx.Err()` |
-| `Session.Call` | `*ocpp.CallError`, `ocpp.ErrTimeout` (it also matches `context.DeadlineExceeded`), `ocpp.ErrConnectionLost`, `ocpp.ErrClosed` (also `server.ErrReplaced`), `ocpp.ErrBusy`, `ctx.Err()` (the caller's own deadline does not match `ocpp.ErrTimeout`), `ocpp.ErrProtocol` |
+| `Session.Call` | `*ocpp.CallError`, `ocpp.ErrTimeout` (it also matches `context.DeadlineExceeded`), `ocpp.ErrConnectionLost`, `ocpp.ErrClosed` (also `server.ErrReplaced`), `ocpp.ErrBusy`, `ctx.Err()` (the caller's own deadline does not match `ocpp.ErrTimeout`), `ocpp.ErrProtocol`, `ocpp.ErrNotAuthorized` (the message authorizer refused) |
 | typed call functions on a session | as `Session.Call`, and `*ocpp.ValidationError`, `ocpp.ErrWrongDirection`, `ocpp.ErrUnsupportedVersion` |
-| `Session.Send` | `ocpp.ErrUnsupportedVersion`, `ocpp.ErrClosed`, `ocpp.ErrConnectionLost`, `ctx.Err()` |
+| `Session.Send` | `ocpp.ErrUnsupportedVersion`, `ocpp.ErrClosed`, `ocpp.ErrConnectionLost`, `ctx.Err()`, `ocpp.ErrNotAuthorized` |
 | `Session.Err` | nil while connected; `ocpp.ErrClosed`, `server.ErrReplaced`, or an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the station sent a close frame: `Normal()` when it closed on purpose) |
-| `Authenticator` results | `ErrUnknownStation` → 404, `*StatusError` → its code, any other error → 401 |
+| `Authenticator` results | `ErrUnknownStation` → 404, `*StatusError` → its code, any other error → 401, a panic or `runtime.Goexit` → 500, an allow after the request ended or `Shutdown` began → 503; `OnConnectFailed` gets `ErrNotAuthenticated` wrapping the error |

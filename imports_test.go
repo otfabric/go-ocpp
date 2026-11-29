@@ -25,8 +25,10 @@ var allowedImports = map[string][]string{
 	"ocppj":              {module, module + "/internal/jsontext"},
 	"internal/transport": {"github.com/coder/websocket"},
 	"internal/engine":    {module, module + "/ocppj", module + "/internal/transport", module + "/internal/after"},
-	"client":             {module, module + "/ocppj", module + "/internal/engine", module + "/internal/transport"},
-	"server":             {module, module + "/ocppj", module + "/internal/engine", module + "/internal/transport"},
+	"client":             {module, module + "/ocppj", module + "/internal/engine", module + "/internal/hooks", module + "/internal/transport"},
+	"server":             {module, module + "/ocppj", module + "/internal/engine", module + "/internal/hooks", module + "/internal/transport"},
+	// The recovering wrappers of the observations: the root package only.
+	"internal/hooks": {module},
 	// The test kit: a real client and server, nothing internal.
 	"ocpptest": {module, module + "/client", module + "/server"},
 	// Version packages: the root package and their runtime, internal/wire.

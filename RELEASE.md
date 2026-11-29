@@ -5,6 +5,162 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.6.0
+
+**Date:** 2026-11-29
+**Previous release:** v0.5.0
+
+## Summary
+
+A minor release for otfabric/engineering policy 1.7 (SEC-R02, decision
+points; OBS-R02, security-relevant facts). The client and the server gain
+a message authorizer, one place that decides whether each incoming CALL
+or SEND may be handled and each outgoing one sent, and a decision
+observer that reports every decision of it and of the server's
+`Authenticator`. Application code that does not return normally, by a
+panic or by `runtime.Goexit`, no longer leaves a connection or a session
+half served, and observation callbacks that panic are recovered. Refused
+connections are reported with typed errors, and `ConnInfo` says where a
+connection came from. No dependency changes; the policy pin moves to 1.7.
+
+## Changes
+
+### Breaking
+
+Who is affected was checked against the two dependants in the
+organisation, ocppctl and ocpp-interop's own go-ocpp adapter (both on
+v0.5.0): neither builds `ConnInfo` without field names, compares the
+error texts below, or relies on a callback panicking through the library.
+
+- `ocpp.ConnInfo` has a new field, `RemoteAddr`. A composite literal
+  without field names no longer compiles; with field names it does.
+- The server's `Authenticator` is recovered by the server: one that panics
+  refuses the station with HTTP 500, is logged at Error with its stack and
+  reported to `OnConnectFailed` with an error wrapping
+  `server.ErrNotAuthenticated` and `ocpp.ErrHandlerPanic`; before, the
+  panic reached the HTTP server, which closed the connection. One that
+  allows after the station's request ended, or after `Shutdown` or `Close`
+  began, refuses with HTTP 503 (`ocpp.ErrDecisionEnded`).
+- The errors `Metrics.OnConnectFailed` gets from the server wrap typed
+  sentinels, and their texts change: an authenticator refusal reads
+  `ocpp: authentication refused: …` (it was `authentication: …`), and the
+  others start with the sentinel's text. Test with `errors.Is`.
+- A URL without a station identity (HTTP 404) is now reported to
+  `OnConnectFailed`, with `server.ErrInvalidIdentity`.
+- Metrics methods, frame observers and the client's state handler that
+  panic are recovered and logged; before, a panic on a connection's goroutine ended the process, and one on the HTTP request's goroutine reached the HTTP server. A
+  `runtime.Goexit` in a metrics method or a frame observer on a
+  connection's reader, writer or pinger closes that connection as lost
+  (1011, `ocpp.ErrHandlerPanic`).
+- The client's `ConnInfo.SessionID` is a random identifier per connection,
+  as the server's is; it was empty. The client's log entries of a
+  connection carry `session_id`. An application that used an empty
+  `SessionID` to tell the client's callbacks from the server's tests
+  `Role` instead.
+- `Metrics.OnCallHandled` is called when the answer to a CALL is decided,
+  before it is queued and written, as the code did; its documentation said
+  "answered".
+
+### Added
+
+- `ocpp.MessageAuthorizer`, `ocpp.MessageAuthorizerFunc`,
+  `ocpp.MessageRequest`, and `client.WithMessageAuthorizer` and
+  `server.WithMessageAuthorizer`: asked about every incoming CALL and SEND
+  before its handler, and every outgoing one before it is sent, with a
+  copy of the payload. A refused incoming CALL is answered with
+  `SecurityError` (or the code of the `*ocpp.CallError` it returned), a
+  refused SEND is dropped, a refused outgoing message is not sent and its
+  `Call` or `Send` returns `ocpp.ErrNotAuthorized`. One that panics or
+  calls `runtime.Goexit` refuses; one that allows after the connection
+  ended refuses. A nil authorizer makes `New` fail.
+- `ocpp.Decision`, `ocpp.DecisionObserver`, `ocpp.DecisionOutcome`
+  (`DecisionAllowed`, `DecisionRefused`, `DecisionFailed`,
+  `DecisionEnded`), and `client.WithDecisionObserver` and
+  `server.WithDecisionObserver`: every decision of the message authorizer
+  and of the server's `Authenticator`, with its outcome, error, duration
+  and the connection's `SessionID` and the message ID.
+- `ocpp.ErrNotAuthorized`, `ocpp.ErrDecisionEnded`.
+- `server.ErrInvalidIdentity`, `server.ErrOriginRefused`,
+  `server.ErrNotAuthenticated`, `server.ErrAlreadyConnected`,
+  `server.ErrStationLimit`: what a refused connection's error wraps.
+- `ocpp.ConnInfo.RemoteAddr`: the network address of the station's
+  request on the server, also for a refused connection.
+- `server.New` refuses a nil `AuthenticatorFunc`.
+- `client.New` and `server.New` log at Warn when the dispatcher for OCPP
+  2.1 does not implement `ocpp.SendDispatcher` (a wrapper that does not
+  forward `DispatchSend`), whose SENDs would otherwise be dropped without
+  a word at start.
+
+### Fixed
+
+- A server `WithSessionHandler` onConnect that called `runtime.Goexit`, or
+  a metrics `OnConnect` that panicked, left the session registered after
+  its connection ended; the session is now removed and its end reported.
+- A handler, handler interceptor or SEND handler that called
+  `runtime.Goexit` left the connection without a dispatcher: its CALL was
+  not answered and later messages were not handled. The CALL is now
+  answered with `InternalError` and a new dispatcher goroutine goes on.
+- A function registered with `ocpp.AfterResponse` that called
+  `runtime.Goexit` stopped the functions after it; they now run.
+- A CALL that a function registered with `ocpp.AfterResponse` sent could
+  in rare timing be written before the response of the CALL that
+  registered it; the writer now sends queued results first.
+- The documented order of the server's handshake checks: the Origin check
+  runs before the authenticator, as the code did.
+- The `OnConnectFailed` documentation said `info.Version` is zero; on the
+  server it is the version chosen from the station's offer.
+
+### Tests
+
+- `internal/engine`: `TestAuthorizerRefusesIncomingCall`,
+  `TestAuthorizerRefusesIncomingSend`, `TestAuthorizerRequestIsACopy`,
+  `TestDispatcherGoexitAndPanic` (authorizer, handler, interceptor and SEND
+  handler; the next CALL is answered), `TestAuthorizerLateDecision`,
+  `TestAuthorizerPendingDuringDrain`, `TestAuthorizerOutgoing`,
+  `TestAuthorizerNotAskedForLibraryAnswers`, `TestIOGoroutineGoexit`,
+  `TestAfterResponseGoexit`, and `TestRequestPathAllocationBudgetUnset`
+  (allocations of the request path with nothing configured, held to the
+  counts of v0.5.0).
+- `ocpp`: `TestDecisionOutcomeString`, `TestMessageAuthorizerFunc`.
+- `internal/hooks`: `TestRecovered`, `TestUnsetIsNotWrapped`,
+  `TestCheckSendDispatcher`.
+- `e2e`: `TestAuthenticatorDoesNotReturnNormally`,
+  `TestAuthenticatorLateDecision`, `TestSessionHandlerGoexit`,
+  `TestObservationsThatPanic`, `TestRefusalReasons`,
+  `TestNilDecisionPoints`, `TestMessageAuthorizerRefuseAllSweep` (every
+  version, both roles, both directions, every action, the 2.1 SENDs and
+  an unknown action: no handler runs, every CALL gets `SecurityError`,
+  every decision is reported with the connection's `SessionID`), and
+  `TestClientSessionIDPerConnection`.
+
+### Documentation
+
+- Decision points (kinds, where they run, what they hold, context, late
+  decisions, what they grant, how to end a grant): SECURITY.md, API.md,
+  API_SERVER.md, API_CLIENT.md, LIMITATIONS.md, ARCHITECTURE.md.
+- Security-relevant facts (stage and key per fact, delivery, the cost when
+  unset): OBSERVABILITY.md. Errors and refusals: ERRORS.md. What is
+  recovered, by where it runs: API.md. docs/api regenerated.
+- The policy pin moves to otfabric/engineering 1.7 (`.otfabric/policy.yaml`,
+  docs.yml, AGENTS.md).
+
+## Verification
+
+- `make check` (Go 1.27.4; `make test-min` on Go 1.26.0): lint, vet,
+  govulncheck, race tests, coverage (98.2 % total, every package at least
+  90 %), cross builds, examples, docsync. Every changed line outside tests
+  is covered.
+- `make e2e`; `make chaos` (30 s); `make soak SOAKTIME=2m` (chaos for
+  2 minutes, then the parallel and exhaustion tests 20 times); `make fuzz`
+  (every target 30 s): all pass.
+- gorelease against v0.5.0: compatible changes only (23 additions in `ocpp`, `client` and `server`), "v0.6.0 is a valid semantic version for this release". The breaking changes above are behaviour and error texts, plus the unkeyed-literal case of a new struct field, which API diffing counts as compatible.
+- The allocation budget of the unset request path is the count of v0.5.0
+  on Go 1.26.0 and 1.27.4 (CALL 10 and 12, SEND 3).
+- ocppctl and ocpp-interop's `own/go-ocpp` adapter build, vet and pass
+  their tests against this release.
+
+---
+
 ## v0.5.0
 
 **Date:** 2026-11-16

@@ -103,6 +103,48 @@ application can bound it itself.
   that connection, and a CSMS that stops in the middle of the closing
   handshake can hold `Close`.
 
+## Decision points
+
+What the decision points ([SECURITY.md](SECURITY.md#decision-points)) do
+not decide, and what they leave to the application:
+
+- **Not decided by the message authorizer:** CALLRESULT, CALLERROR and
+  CALLRESULTERROR frames (they answer a CALL this end sent, which was
+  decided), malformed frames (answered or dropped by the codec, see
+  [ERRORS.md](ERRORS.md#malformed-frames)), and the library's own answers
+  (`NotImplemented` for a connection without a handler). The authorizer
+  is asked before validation, so it also sees CALLs that validation then
+  refuses.
+- **No decision point for the client's admission of the CSMS.** Whom the
+  client trusts is the TLS configuration (`WithTLS`, `WithHTTPClient`);
+  there is no callback after the handshake that can refuse the CSMS.
+- **No decision point for what an allowed message leads to.** Functions
+  registered with `ocpp.AfterResponse`, and later actions of the
+  application, are not asked about.
+- **A grant is not withdrawn by the library.** Neither the `Authenticator`
+  nor the message authorizer is asked again during a connection; the
+  application ends a session to end its admission.
+- **Pending authentications are not counted by `WithMaxStations`.** An
+  `Authenticator` that blocks holds its HTTP request, bounded by the
+  request's own context (the station leaving, the HTTP server's timeouts),
+  not by the station limit.
+- **A decision that blocks holds its connection's dispatcher.** The
+  library does not time out the message authorizer; its context ends with
+  the connection (incoming) or the caller's (outgoing).
+- **A `runtime.Goexit` in the client's state handler** leaves the client's
+  lock held: the state handler must not call it (a panic is recovered).
+- **A message over `WithMaxMessageSize` is not a typed fact.** The
+  WebSocket library closes the connection with 1009 and returns an error
+  of no exported type; the connection's end is reported
+  (`OnDisconnect`, wrapping `ErrConnectionLost`), but not as a size limit
+  reached, since telling it apart would mean matching the error's text.
+- **A wrapped dispatcher hides the SENDs.** 2.1 SENDs reach a dispatcher
+  only when it implements `ocpp.SendDispatcher`; a dispatcher wrapped in
+  an application type that does not forward `DispatchSend` has its SENDs
+  dropped after the authorizer allowed them, logged at Warn; `New` warns
+  when the 2.1 dispatcher lacks it
+  ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)).
+
 ## Platform differences
 
 - **The range of an integer field is that of the platform's `int`.** The

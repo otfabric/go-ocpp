@@ -107,7 +107,7 @@ const (
 | `WithInsecureTransport()` | off | Allow `ws://` |
 | `WithCompression()` | off | Offer RFC 7692 compression (2.x CSMSs must support it); `ConnInfo.Compression` says whether the CSMS accepted it |
 | `WithReconnect(Reconnect{…})` | off | Redial after a lost connection with the back-off of 2.x Part 4 §5.4; see `DefaultReconnect()` |
-| `WithStateHandler(f)` | none | Called on every state change with its cause, with the client's lock held; may read `State`, `Version`, `ID` and `Err`; must not block or call `Close`, `Connect` or `Call`, and must return normally (it is not recovered) |
+| `WithStateHandler(f)` | none | Called on every state change with its cause, with the client's lock held; may read `State`, `Version`, `ID` and `Err`; must not block or call `Close`, `Connect` or `Call`. A panic is recovered and logged; it must not call `runtime.Goexit`, which leaves the lock held |
 | `WithHandshakeTimeout(d)` | 30 s | Dial, TLS and WebSocket handshakes |
 | `WithResponseTimeout(d)` | 30 s | Wait for a CALL's response (2.x: MessageTimeout of OCPPCommCtrlr) |
 | `WithWriteTimeout(d)` | 10 s | Writing one message; then the connection is lost |
@@ -117,10 +117,12 @@ const (
 | `WithMaxBadMessages(n)` | off | Close with 1008 after `n` malformed frames |
 | `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of the CSMS's CALLs and SENDs a second; the rest wait, and once 16 are queued reading waits too. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
 | `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.client` |
-| `WithMetrics(m)` | none | `ocpp.Metrics` |
-| `WithCallInterceptor(i)` | none | Wraps every outgoing CALL and SEND (tracing) |
+| `WithMetrics(m)` | none | `ocpp.Metrics`; a method that panics is recovered and logged |
+| `WithCallInterceptor(i)` | none | Wraps every outgoing CALL and SEND (tracing); not a decision point |
 | `WithHandlerInterceptor(i)` | none | Wraps every incoming CALL and SEND, on the connection's dispatcher goroutine; recovered like a handler when it does not return normally (`InternalError`, `ErrHandlerPanic`) |
-| `WithFrameObserver(f)` | none | Sees every frame, raw and borrowed; must not block or keep the slice, and must return normally (it is not recovered) |
+| `WithFrameObserver(f)` | none | Sees every frame, raw and borrowed; must not block or keep the slice. A panic is recovered and logged; a `runtime.Goexit` closes the connection as lost |
+| `WithMessageAuthorizer(a)` | none (every message goes on) | Decision point for every CALL and SEND of the CSMS, before its handler, and of the station, before it is sent ([API.md](API.md#decision-points)); nil makes `New` fail |
+| `WithDecisionObserver(f)` | none | Receives every decision of the message authorizer (`ocpp.Decision`); recovered when it panics |
 
 ## States and reconnection
 
@@ -168,11 +170,11 @@ func (e *HandshakeError) Error() string // "HTTP 401 Unauthorized"
 
 | Method | Errors (test with `errors.Is` / `errors.As`) |
 |---|---|
-| `New` | `ocpp.ErrInvalidOption` |
+| `New` | `ocpp.ErrInvalidOption` (also for a nil message authorizer) |
 | `Connect` | `ocpp.ErrConnectFailed`, with a `*HandshakeError` (`StatusCode`) when the CSMS refused the handshake with an HTTP status other than 101 (a 101 whose upgrade is broken has none), and `ocpp.ErrUnsupportedVersion` when no subprotocol was agreed; `ocpp.ErrClosed` |
-| `Call` | `*ocpp.CallError` (the CSMS answered with a CALLERROR), `ocpp.ErrTimeout` (no response within the response timeout; it also matches `context.DeadlineExceeded`), `ocpp.ErrNotConnected`, `ocpp.ErrConnectionLost`, `ocpp.ErrClosed`, `ocpp.ErrBusy`, `ctx.Err()` (the caller's own deadline does not match `ocpp.ErrTimeout`), `ocpp.ErrProtocol` (a response that does not decode) |
+| `Call` | `*ocpp.CallError` (the CSMS answered with a CALLERROR), `ocpp.ErrTimeout` (no response within the response timeout; it also matches `context.DeadlineExceeded`), `ocpp.ErrNotConnected`, `ocpp.ErrConnectionLost`, `ocpp.ErrClosed`, `ocpp.ErrBusy`, `ctx.Err()` (the caller's own deadline does not match `ocpp.ErrTimeout`), `ocpp.ErrProtocol` (a response that does not decode), `ocpp.ErrNotAuthorized` (the message authorizer refused it; not sent) |
 | typed call functions | as `Call`, and `*ocpp.ValidationError` (wraps `ocpp.ErrInvalidMessage`; a response failing validation also wraps `ocpp.ErrProtocol`), `ocpp.ErrWrongDirection`, `ocpp.ErrUnsupportedVersion` |
-| `Send` | `ocpp.ErrUnsupportedVersion` (not 2.1), `ocpp.ErrNotConnected`, `ocpp.ErrClosed`, `ctx.Err()` |
+| `Send` | `ocpp.ErrUnsupportedVersion` (not 2.1), `ocpp.ErrNotConnected`, `ocpp.ErrClosed`, `ctx.Err()`, `ocpp.ErrNotAuthorized` |
 | `Shutdown` | `ctx.Err()` |
 | `SetReconnect` | `ocpp.ErrInvalidOption` |
 | `Err` | nil while connecting or connected; while disconnected, an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the CSMS sent a close frame) or `ocpp.ErrConnectFailed`; `ocpp.ErrClosed` once closed |

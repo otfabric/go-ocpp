@@ -20,6 +20,7 @@ func New(rawURL string, opts ...Option) (*Client, error)
 func WithBasicAuth(username, password string) Option
 func WithCallInterceptor(i ocpp.Interceptor) Option
 func WithCompression() Option
+func WithDecisionObserver(f ocpp.DecisionObserver) Option
 func WithFrameObserver(f ocpp.FrameObserver) Option
 func WithHTTPClient(c *http.Client) Option
 func WithHandler(v ocpp.Version, d ocpp.Dispatcher) Option
@@ -32,6 +33,7 @@ func WithLogger(l *slog.Logger) Option
 func WithMaxBadMessages(n int) Option
 func WithMaxMessageSize(n int) Option
 func WithMaxQueuedCalls(n int) Option
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option
 func WithMetrics(m ocpp.Metrics) Option
 func WithPingInterval(d time.Duration) Option
 func WithReconnect(r Reconnect) Option

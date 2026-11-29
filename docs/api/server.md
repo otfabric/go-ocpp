@@ -27,6 +27,30 @@ Defaults of the server options.
 ## Variables
 
 ```go
+var (
+	// ErrInvalidIdentity: the URL does not end with a station identity
+	// (HTTP 404), or, on an OCPP 2.x connection, the identity is not an
+	// identifierString of at most 48 characters without ":" (HTTP 400).
+	ErrInvalidIdentity = errors.New("ocpp: invalid station identity")
+	// ErrOriginRefused: a browser's Origin names another host and
+	// WithOriginPatterns does not allow it (HTTP 403).
+	ErrOriginRefused = errors.New("ocpp: origin not allowed")
+	// ErrNotAuthenticated: the Authenticator refused (HTTP 404 for
+	// ErrUnknownStation, the code of a *StatusError, else 401), or did not
+	// return normally (HTTP 500; the error wraps ocpp.ErrHandlerPanic too).
+	// The Authenticator's own error is wrapped next to it.
+	ErrNotAuthenticated = errors.New("ocpp: authentication refused")
+	// ErrAlreadyConnected: RejectNew, and the identity has a session or a
+	// connection being admitted (HTTP 409).
+	ErrAlreadyConnected = errors.New("ocpp: station already connected")
+	// ErrStationLimit: WithMaxStations sessions exist (HTTP 503).
+	ErrStationLimit = errors.New("ocpp: station limit reached")
+)
+```
+
+The reasons for which the server refuses a connection, wrapped in the error that Metrics.OnConnectFailed gets (errors.Is). The checks run in the order of ServeHTTP: identity, Origin, authentication, subprotocol, shutdown, an identity already connected, the station limit, the WebSocket handshake. A refusal for a reason after ErrNotAuthenticated is a connection the authenticator allowed.
+
+```go
 var ErrReplaced = fmt.Errorf("%w: replaced by a new connection of the station", ocpp.ErrClosed)
 ```
 
@@ -138,7 +162,7 @@ Option configures a Server.
 func WithAuthenticator(a Authenticator) Option
 ```
 
-WithAuthenticator sets the authenticator, which decides about every connection before the WebSocket upgrade. A server needs one, or WithoutAuthentication.
+WithAuthenticator sets the authenticator, which decides about every connection before the WebSocket upgrade. A server needs one, or WithoutAuthentication. A nil Authenticator, or a nil AuthenticatorFunc, makes New fail.
 
 #### func WithCallInterceptor
 
@@ -148,13 +172,21 @@ func WithCallInterceptor(i ocpp.Interceptor) Option
 
 WithCallInterceptor wraps every CALL sent to a station.
 
+#### func WithDecisionObserver
+
+```go
+func WithDecisionObserver(f ocpp.DecisionObserver) Option
+```
+
+WithDecisionObserver sets the function that receives every decision of the server's decision points: the Authenticator's about each connection it is asked about, and the message authorizer's about each message (ocpp.Decision, ocpp.DecisionObserver). It is called synchronously and must return at once; one that panics is recovered and logged.
+
 #### func WithFrameObserver
 
 ```go
 func WithFrameObserver(f ocpp.FrameObserver) Option
 ```
 
-WithFrameObserver sees every frame sent and received.
+WithFrameObserver sees every frame sent and received. One that panics is recovered and logged (ocpp.FrameObserver).
 
 #### func WithHandler
 
@@ -228,13 +260,21 @@ func WithMaxStations(n int) Option
 
 WithMaxStations limits the number of simultaneous sessions. Further connections are refused with HTTP 503.
 
+#### func WithMessageAuthorizer
+
+```go
+func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option
+```
+
+WithMessageAuthorizer sets the decision point for messages: it is asked about every CALL and SEND a station sends, before its handler, and every CALL and SEND the server sends, before it is sent (ocpp.MessageAuthorizer says what it is given, what it holds and how it refuses). Without it every message goes on as the protocol says. A nil MessageAuthorizer, or a nil MessageAuthorizerFunc, makes New fail.
+
 #### func WithMetrics
 
 ```go
 func WithMetrics(m ocpp.Metrics) Option
 ```
 
-WithMetrics sets the metrics callbacks.
+WithMetrics sets the metrics callbacks. A callback that panics is recovered and logged with its stack (ocpp.Metrics).
 
 #### func WithOriginPatterns
 
@@ -424,7 +464,7 @@ Serve serves stations on ln until Shutdown or Close, after which it returns ocpp
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 ```
 
-ServeHTTP accepts one station's WebSocket connection and serves it until it ends. Before the upgrade it authenticates and applies the limits; a refusal is an HTTP error response. A station that offers no supported subprotocol gets a completed handshake without one, and the connection is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2).
+ServeHTTP accepts one station's WebSocket connection and serves it until it ends. Before the upgrade it authenticates and applies the limits; a refusal is an HTTP error response, reported to Metrics.OnConnectFailed with an error that says why (ErrInvalidIdentity, ErrOriginRefused, ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others below). A station that offers no supported subprotocol gets a completed handshake without one, and the connection is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2).
 
 #### func (Server) Shutdown
 
