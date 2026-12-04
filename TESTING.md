@@ -96,7 +96,9 @@ the full C1-C12 matrix of the other callbacks is not yet listed here.
 | C1 | `TestStateHandlerBlocks` | a handler that blocks on a goroutine of the library holds no lock: `Call` and `SetReconnect` proceed |
 | C2, C3 | `TestStateHandlerCallsTheClient` | `Send`, `Call`, `SetReconnect` and `Connect` from the handler on every state, through a redial and `Close`, return their documented results; none deadlocks |
 | C4 | `TestStateHandlerCallsClose` | `Close` from the handler on the goroutine of `Connect` and on a goroutine of the library returns, and `Closed` is reported after the change the handler was told of |
+| C4 | `TestStateHandlerClosesWhileConnecting` | `Close` from the report of Connecting returns; that `Connect` fails with `ErrClosed` and dials nothing |
 | C5 | `TestStateHandlerBacklogIsBounded` | while the handler blocks, at most 16 changes wait; then `Connect` fails at once with `ErrBusy` and dials nothing |
+| C5 | `TestStateHandlerSupervisorBacklog` | while the handler blocks, the supervisor records lost connections and redials until 16 changes wait, then waits to record the next loss until the handler returns or `Close` |
 | C10 | `TestStateHandlerGoexit` | a `runtime.Goexit` in the handler (on `Connect`, and on a goroutine of the library) or in `OnConnect` ends only its goroutine; an abandoned `Connect` is reported as failed, the next changes are reported, and `Close` returns |
 | C11 | `TestStateHandlerBlocks` | `Close` returns while the handler blocks; the one goroutine left is the handler's (no supervisor, reader, writer or dispatcher); once released it is told of `Closed`, and the leak check finds nothing |
 

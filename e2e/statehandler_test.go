@@ -293,6 +293,123 @@ func TestStateHandlerCallsClose(t *testing.T) {
 	}
 }
 
+// C4: a state handler that calls Close while Connect reports Connecting,
+// on Connect's goroutine: Close returns, Connect fails with ErrClosed
+// without dialling, and Closed is reported after Connecting.
+func TestStateHandlerClosesWhileConnecting(t *testing.T) {
+	noLeak(t)
+	var dials atomic.Int32
+	auth := server.AuthenticatorFunc(func(context.Context, server.ConnectRequest) error {
+		dials.Add(1)
+		return nil
+	})
+	_, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithAuthenticator(auth))
+	var c *client.Client
+	log := newStates()
+	closed := make(chan error, 1)
+	handler := func(s ocpp.State, err error) {
+		log.handler(s, err)
+		if s == ocpp.Connecting {
+			closed <- c.Close()
+		}
+	}
+	c = station(t, base+"EARLY", client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithStateHandler(handler))
+	var err error
+	within(t, "Connect", func() { err = c.Connect(context.Background()) })
+	if !errors.Is(err, ocpp.ErrClosed) {
+		t.Fatalf("Connect: %v, want ErrClosed", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("Close from the state handler: %v", err)
+	}
+	log.wait(t, "[Connecting Closed]")
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("%d dials after Close", n)
+	}
+}
+
+// C5: while a state handler on a goroutine of the library does not return,
+// the supervisor records lost connections and redials until 16 changes
+// wait; it then waits to record the next loss, until the handler returns
+// (the redials go on) or Close (it ends).
+func TestStateHandlerSupervisorBacklog(t *testing.T) {
+	for _, release := range []bool{true, false} {
+		name := "until Close"
+		if release {
+			name = "until the handler returns"
+		}
+		t.Run(name, func(t *testing.T) {
+			noLeak(t)
+			started, sessions := sessionsOf()
+			_, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(), started)
+			gate := make(chan struct{})
+			blocked := make(chan struct{})
+			var once sync.Once
+			handler := func(s ocpp.State, _ error) {
+				if s == ocpp.Disconnected {
+					once.Do(func() {
+						close(blocked)
+						<-gate
+					})
+				}
+			}
+			defer func() {
+				select {
+				case <-gate:
+				default:
+					close(gate)
+				}
+			}()
+			c := station(t, base+"SUPERVISED", client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithStateHandler(handler),
+				client.WithReconnect(client.Reconnect{WaitMinimum: time.Millisecond}))
+			var err error
+			within(t, "Connect", func() { err = c.Connect(context.Background()) })
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			cur := nextSession(t, sessions)
+			waiting := false
+			for cycles := 0; !waiting; cycles++ {
+				if cycles > 16 {
+					t.Fatal("the supervisor did not wait for the state handler")
+				}
+				if err := cur.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// The redial's session, or the supervisor waiting to
+				// record the loss.
+				deadline := time.Now().Add(bound)
+				for {
+					select {
+					case s := <-sessions:
+						cur = s
+					default:
+						if goroutinesIn("client.(*Client).waitReported") == 0 {
+							if time.Now().After(deadline) {
+								t.Fatal("neither a redial nor a wait")
+							}
+							runtime.Gosched()
+							continue
+						}
+						waiting = true
+					}
+					break
+				}
+			}
+			select {
+			case <-blocked:
+			default:
+				t.Fatal("the handler was not held")
+			}
+			if release {
+				close(gate)
+				nextSession(t, sessions) // the loss is recorded, and the client redials
+			}
+			within(t, "Close", func() { _ = c.Close() })
+		})
+	}
+}
+
 // goroutinesIn reports how many goroutines have fn in their stack.
 func goroutinesIn(fn string) int {
 	buf := make([]byte, 1<<20)

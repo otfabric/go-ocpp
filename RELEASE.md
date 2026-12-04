@@ -67,7 +67,11 @@ do not set a state handler.
 
 - `e2e`: `TestStateHandlerCallsTheClient` (C2, C3),
   `TestStateHandlerCallsClose` (C4), `TestStateHandlerBlocks` (C1, C11),
-  `TestStateHandlerBacklogIsBounded` (C5), `TestStateHandlerGoexit` (C10).
+  `TestStateHandlerBacklogIsBounded` (C5), `TestStateHandlerGoexit` (C10),
+  `TestStateHandlerClosesWhileConnecting` (C4: Close from the report of
+  Connecting fails that Connect with `ErrClosed`, without a dial) and
+  `TestStateHandlerSupervisorBacklog` (C5: the supervisor waits to record
+  a loss while 16 changes wait, until the handler returns or Close).
   Each waits for events, never for a fixed time. At v0.6.0 the first four
   deadlock.
 - `e2e` `TestClientDoneAndErr` and `TestClientDoneWhileReconnecting`
