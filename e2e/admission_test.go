@@ -137,3 +137,34 @@ func TestAuthenticatorDeadline(t *testing.T) {
 		t.Fatal("a late decision admitted the station")
 	}
 }
+
+// A station that connects after Shutdown began is refused with HTTP 503
+// (ocpp.ErrClosed) before the Authenticator is asked: the application's own
+// HTTP server may still pass requests to a server that is shutting down.
+func TestAuthenticatorNotAskedAfterShutdown(t *testing.T) {
+	noLeak(t)
+	var asked atomic.Int32
+	obs := &observed{}
+	auth := server.AuthenticatorFunc(func(context.Context, server.ConnectRequest) error {
+		asked.Add(1)
+		return nil
+	})
+	srv, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithAuthenticator(auth), server.WithMetrics(obs))
+	ctx, cancel := context.WithTimeout(context.Background(), admissionBound)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	c := station(t, base+"LATECOMER", client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithHandshakeTimeout(admissionBound))
+	var he *client.HandshakeError
+	if err := connectErr(c, admissionBound); !errors.As(err, &he) || he.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Connect after Shutdown: %v, want HTTP 503", err)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("the Authenticator was asked %d times after Shutdown", n)
+	}
+	failed := obs.snapshot().failed
+	if len(failed) != 1 || !errors.Is(failed[0], ocpp.ErrClosed) {
+		t.Fatalf("OnConnectFailed %v, want ErrClosed", failed)
+	}
+}
