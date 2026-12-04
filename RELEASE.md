@@ -19,12 +19,14 @@ longer run with the client's lock held: a state handler that called `Send`
 or `SetReconnect`, or a metrics callback that called the client,
 deadlocked the whole client, `Close` included. They are now reported after
 the lock is released, in order, one call at a time. Pending
-authentications are bounded in time and counted. No API changes; no
-dependency changes; the policy pin stays at 1.7.
+authentications, and the TLS handshakes of a server that listens itself,
+are bounded in time and counted. No API changes; no dependency changes;
+the policy pin stays at 1.7.
 
 Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-ocpp.md)):
-closed: OCPP-1 (priority P0). Mitigated, in part: OCPP-6 (priority P0),
-pending authentications are bounded in time and counted. Still open:
+closed: OCPP-1 and OCPP-6 (priority P0), OCPP-6 being
+[GHSA-vhgf-h95f-9v25](https://github.com/otfabric/go-ocpp/security/advisories/GHSA-vhgf-h95f-9v25).
+Still open:
 OCPP-2 to OCPP-5, OCPP-7 and OCPP-8; in particular a blocking frame
 observer or log handler on a connection's reader or writer (OCPP-3), and
 the bounded, counted wait for a state handler that blocks on the
@@ -78,6 +80,20 @@ do not set a state handler.
   `http.Server`; an allow returned after that refuses with HTTP 503
   (`ocpp.ErrDecisionEnded`), as an allow after the station left already
   did.
+- With `WithTLS`, `ListenAndServe` and `Serve` run the TLS handshakes
+  themselves, each on a goroutine of its own, before the connection
+  reaches their `http.Server`: at most `WithMaxStations` at a time, of
+  which one source (an IPv4 address, or an IPv6 /64) has at most an eighth
+  (at least one). A connection past either is closed at once and reported
+  to `Metrics.OnConnectFailed` (`ErrStationLimit`) and the log, off the
+  goroutine that accepts. A handshake's context ends at
+  `WithHandshakeTimeout`, `Shutdown` or `Close`, and its connection is
+  closed then, also while a `tls.Config` callback ignores the context; such
+  a callback keeps its place until it returns. A handshake that fails is
+  reported the same way, where before only net/http logged it. Before, the
+  handshakes ran inside net/http, neither counted nor closed at the
+  deadline. A `Server` mounted in an `http.Server` of the application
+  leaves the TLS handshake to that server, as before (now documented).
 
 ### Tests
 
@@ -85,6 +101,15 @@ do not set a state handler.
   station gets HTTP 503 at once, the `Authenticator` is not asked, and an
   admitted session is served) and `TestAuthenticatorDeadline` (C1: the
   context's deadline, and a late allow refused).
+  `TestTLSHandshakeShareOfOneSource` (C1, C5: one source, IPv4 or a
+  /64, past its share is closed at once and reported, while another
+  source's handshake completes), `TestTLSHandshakeBudget` (C5: past the
+  budget, and every refusal reported while the report blocks),
+  `TestTLSHandshakeDeadlineClosesTheConnection` (C11: the deadline closes
+  the connection while `GetCertificate` ignores it, and its place is held
+  until it returns) and `TestShutdownEndsTLSHandshakes` (C4) fail at
+  v0.6.0 (they wait without end). `server`: `TestSourceOf`,
+  `TestTLSAcceptorPassesListenerErrors`, `TestTLSAcceptorClose`.
   `TestAuthenticatorNotAskedAfterShutdown`: a station that connects
   through the application's HTTP server after `Shutdown` began gets HTTP
   503 (`ocpp.ErrClosed`) without asking the `Authenticator`.
@@ -113,7 +138,8 @@ do not set a state handler.
   OBSERVABILITY.md, LIMITATIONS.md, ARCHITECTURE.md, TESTING.md (the
   state handler's C rows). docs/api regenerated.
 - `server.Authenticator`, `WithMaxStations`, `WithHandshakeTimeout`,
-  `ErrStationLimit`; API_SERVER.md, LIMITATIONS.md.
+  `WithTLS`, `Server.Serve`, `ErrStationLimit`; API_SERVER.md (a mounted
+  `Server`'s TLS handshake is the application's), LIMITATIONS.md.
 - New: docs/upgrading.md.
 
 ## Verification

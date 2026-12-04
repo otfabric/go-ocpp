@@ -129,9 +129,14 @@ not decide, and what they leave to the application:
   request's goroutine and its place in the `WithMaxStations` budget stay
   taken until it returns, and while every place is taken new stations are
   refused with HTTP 503.
-- **The TLS handshake is the HTTP server's.** `WithTLS` callbacks run in
-  net/http before the request reaches the server, outside its budget;
-  `Serve` bounds reading the request headers with `WithHandshakeTimeout`.
+- **A `tls.Config` callback that ignores its context holds its place.**
+  With `WithTLS` on its own listener the server counts the TLS handshakes
+  (`WithMaxStations`, an eighth per source) and closes the connection at
+  `WithHandshakeTimeout`, but Go cannot stop a `GetCertificate` or
+  `VerifyPeerCertificate` that does not return: its goroutine and its
+  place stay taken until it returns. A `Server` mounted in an
+  `http.Server` of the application leaves the TLS handshake to that
+  server.
 - **A decision that blocks holds its connection's dispatcher.** The
   library does not time out the message authorizer; its context ends with
   the connection (incoming) or the caller's (outgoing).

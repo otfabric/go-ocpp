@@ -563,7 +563,15 @@ func (s *Server) ListenAndServe(addr string) error {
 }
 
 // Serve serves stations on ln until Shutdown or Close, after which it
-// returns ocpp.ErrClosed. With WithTLS it serves TLS.
+// returns ocpp.ErrClosed. With WithTLS it serves TLS, and runs the TLS
+// handshakes itself: WithMaxStations handshakes at a time, of which one
+// source (an IPv4 address, or an IPv6 /64) has at most an eighth (at
+// least one); a connection past either is closed at once and reported to
+// Metrics.OnConnectFailed (ErrStationLimit). A handshake's context ends at
+// WithHandshakeTimeout, or at Shutdown or Close, and its connection is
+// closed then, also while a callback of the tls.Config (GetCertificate,
+// VerifyPeerCertificate, ...) ignores the context; such a callback keeps
+// its place until it returns.
 func (s *Server) Serve(ln net.Listener) error {
 	if s.o.tlsConfig != nil {
 		cfg := s.o.tlsConfig.Clone()
@@ -571,7 +579,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		cfg.NextProtos = []string{"http/1.1"}
-		ln = tls.NewListener(ln, cfg)
+		ln = newTLSAcceptor(ln, cfg, s.o.handshakeTimeout, s.o.maxStations, s.log, s.o.metrics)
 	}
 	// IdleTimeout: a connection that is not upgraded (a request the
 	// WebSocket handshake refused) does not stay open waiting for another.
