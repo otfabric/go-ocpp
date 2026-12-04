@@ -73,14 +73,17 @@ type Server struct {
 	sessions  map[string]*Session
 	admitting int            // connections past the checks, not yet registered
 	inFlight  map[string]int // the same, by identity
-	// deciding counts the requests whose Authenticator has not returned.
-	// It is taken before the Authenticator runs and released when it
-	// returns, also by panic or runtime.Goexit; at WithMaxStations a request
-	// is refused with HTTP 503 before the Authenticator is asked.
-	deciding  int
-	closing   bool
-	listeners []*http.Server
-	active    sync.WaitGroup
+	// deciding counts the requests whose Authenticator has not returned,
+	// and decidingBy the same by source (sourceOf). A unit of each is taken
+	// before the Authenticator runs and released when it returns, also by
+	// panic or runtime.Goexit; at WithMaxStations, or at a source's share
+	// of it, a request is refused with HTTP 503 before the Authenticator
+	// is asked.
+	deciding   int
+	decidingBy map[string]int
+	closing    bool
+	listeners  []*http.Server
+	active     sync.WaitGroup
 }
 
 // New returns a Server.
@@ -149,7 +152,7 @@ func New(opts ...Option) (*Server, error) {
 	if d, ok := o.handlers[ocpp.V21]; ok {
 		hooks.CheckSendDispatcher(d, log)
 	}
-	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}}, nil
+	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}}, nil
 }
 
 // Versions returns the versions the server accepts, newest first.
@@ -395,7 +398,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string,
 	}
 	returned := false
 	defer func() {
-		s.releaseDecision()
+		s.releaseDecision(r.RemoteAddr)
 		if p := recover(); p != nil {
 			log.Error("authenticator did not return normally; refused", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
 			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: %v", ocpp.ErrHandlerPanic, p)
@@ -433,9 +436,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string,
 
 // reserveDecision takes one unit of the Authenticator's budget for the
 // request, or refuses it with HTTP 503 at once: when the server is closing,
-// or when WithMaxStations requests already wait for the Authenticator.
-// authenticate releases the unit.
+// when WithMaxStations requests already wait for the Authenticator, or when
+// the request's source (sourceOf its RemoteAddr) already has its share of
+// them (shareOf). authenticate releases the unit.
 func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo) bool {
+	src := sourceOf(info.RemoteAddr)
 	s.mu.Lock()
 	switch {
 	case s.closing:
@@ -448,16 +453,28 @@ func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info o
 		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
 			fmt.Errorf("%w: %d authentications in progress", ErrStationLimit, n))
 		return false
+	case s.decidingBy[src] >= shareOf(s.o.maxStations):
+		n := s.decidingBy[src]
+		s.mu.Unlock()
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
+			fmt.Errorf("%w: %d authentications in progress from %s", ErrStationLimit, n, src))
+		return false
 	}
 	s.deciding++
+	s.decidingBy[src]++
 	s.mu.Unlock()
 	return true
 }
 
-// releaseDecision returns the unit reserveDecision took.
-func (s *Server) releaseDecision() {
+// releaseDecision returns the unit reserveDecision took for a request from
+// remoteAddr.
+func (s *Server) releaseDecision(remoteAddr string) {
+	src := sourceOf(remoteAddr)
 	s.mu.Lock()
 	s.deciding--
+	if s.decidingBy[src]--; s.decidingBy[src] <= 0 {
+		delete(s.decidingBy, src)
+	}
 	s.mu.Unlock()
 }
 

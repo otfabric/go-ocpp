@@ -9,6 +9,8 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,45 @@ import (
 	"github.com/otfabric/go-ocpp/client"
 	"github.com/otfabric/go-ocpp/server"
 )
+
+// pipeCSMS serves a Server on a pipeListener until the test ends.
+func pipeCSMS(t *testing.T, opts ...server.Option) *pipeListener {
+	t.Helper()
+	srv, err := server.New(opts...)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ln := newPipeListener()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+		if err := <-served; !errors.Is(err, ocpp.ErrClosed) {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	return ln
+}
+
+// client returns an HTTP client whose connections reach l from ip.
+func (l *pipeListener) client(ip string) *http.Client {
+	return &http.Client{Transport: &http.Transport{DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			station, csms := net.Pipe()
+			select {
+			case l.conns <- fromConn{Conn: csms, remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: 40000}}:
+				return station, nil
+			case <-l.done:
+			case <-ctx.Done():
+			}
+			_, _ = station.Close(), csms.Close()
+			return nil, net.ErrClosed
+		}}}
+}
 
 // admissionBound is how long a refusal that must not wait for the
 // Authenticator may take; only a defect reaches it.
@@ -46,14 +87,19 @@ func TestAuthenticatorBudget(t *testing.T) {
 		<-gate // its unit stays taken until it returns
 		return nil
 	})
-	_, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithAuthenticator(auth),
+	// Each station from its own source: the budget, not one source's
+	// share of it, is what refuses.
+	ln := pipeCSMS(t, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithAuthenticator(auth),
 		server.WithMaxStations(limit), server.WithHandshakeTimeout(200*time.Millisecond), server.WithMetrics(obs))
-	first := station(t, base+"FIRST", client.WithInsecureTransport(), client.WithVersions(ocpp.V201))
+	from := func(id, ip string, opts ...client.Option) *client.Client {
+		return station(t, "ws://csms/ocpp/"+id, append(opts, client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithHTTPClient(ln.client(ip)))...)
+	}
+	first := from("FIRST", "10.0.7.1")
 	connect(t, first)
 
 	waiting := make(chan error, limit)
-	for _, id := range []string{"W1", "W2", "W3"} {
-		c := station(t, base+id, client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithHandshakeTimeout(admissionBound))
+	for i, id := range []string{"W1", "W2", "W3"} {
+		c := from(id, fmt.Sprint("10.0.7.", 11+i), client.WithHandshakeTimeout(admissionBound))
 		go func() { waiting <- connectErr(c, admissionBound) }()
 	}
 	for range limit {
@@ -67,7 +113,7 @@ func TestAuthenticatorBudget(t *testing.T) {
 	// The budget is taken, past the deadline of each unit: refused at once,
 	// the Authenticator not asked.
 	n := asked.Load()
-	next := station(t, base+"NEXT", client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithHandshakeTimeout(admissionBound))
+	next := from("NEXT", "10.0.7.14", client.WithHandshakeTimeout(admissionBound))
 	start := time.Now()
 	var he *client.HandshakeError
 	if err := connectErr(next, admissionBound); !errors.As(err, &he) || he.StatusCode != http.StatusServiceUnavailable {
@@ -99,7 +145,7 @@ func TestAuthenticatorBudget(t *testing.T) {
 			t.Fatalf("Connect of a late decision: %v, want HTTP 503", err)
 		}
 	}
-	after := station(t, base+"AFTER", client.WithInsecureTransport(), client.WithVersions(ocpp.V201))
+	after := from("AFTER", "10.0.7.1")
 	connect(t, after)
 }
 

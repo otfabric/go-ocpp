@@ -112,6 +112,7 @@ callbacks of the `tls.Config` run counted and with a deadline
 |---|---|---|
 | C1 | `TestAuthenticatorDeadline` | the `Authenticator`'s context ends at `WithHandshakeTimeout`; a late allow is refused |
 | C1, C5 | `TestTLSHandshakeShareOfOneSource` | one source (an IPv4 address, or an IPv6 /64) has at most an eighth of the handshake budget: the next connection is closed at once and reported, while another source's handshake completes |
+| C1, C5 | `TestAuthenticatorShareOfOneSource` | over ws:// and wss://, one source (an IPv4 address, or an IPv6 /64) has at most an eighth of the requests waiting for the `Authenticator`: past it a request is answered 503 at once without asking, another source is still asked, and the units return when the decisions do |
 | C5 | `TestAuthenticatorBudget` | with the budget of pending authentications taken, the next station gets HTTP 503 at once and the `Authenticator` is not asked; an admitted session is served |
 | C5 | `TestTLSHandshakeBudget` | at `WithMaxStations` handshakes in progress the next connection is closed at once; every refusal is reported, also while the report blocks |
 | C4 | `TestShutdownEndsTLSHandshakes`, `TestAuthenticatorNotAskedAfterShutdown` | `Shutdown` ends the handshakes in progress and their callbacks' contexts, and does not wait for a callback that ignores it; after `Shutdown` began the `Authenticator` is not asked |

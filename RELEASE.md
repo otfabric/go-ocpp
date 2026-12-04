@@ -5,6 +5,56 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.7.1
+
+**Date:** 2026-12-04
+**Previous release:** v0.7.0
+
+## Summary
+
+A patch release. The requests that wait for the server's `Authenticator`
+are now also counted per source: one source holds at most an eighth of
+`WithMaxStations` of them, as it already did of the TLS handshakes. With
+this, [GHSA-vhgf-h95f-9v25](https://github.com/otfabric/go-ocpp/security/advisories/GHSA-vhgf-h95f-9v25)
+is closed in v0.7.1. No API changes; no dependency changes; the policy pin
+stays at 1.7.
+
+## Changes
+
+### Fixed
+
+- At most an eighth of `WithMaxStations` (at least one) requests from one
+  source wait for the `Authenticator` at a time; the next request from
+  that source is refused with HTTP 503 (`ErrStationLimit`) without asking
+  it, and reported to `Metrics.OnConnectFailed`. A source is an IPv4
+  address, or an IPv6 /64, of the request's `RemoteAddr`, as for the TLS
+  handshakes. Its unit is given back when the `Authenticator` returns,
+  however it returns. Over ws:// and wss://, own listener or mounted.
+
+### Tests
+
+- `e2e`: `TestAuthenticatorShareOfOneSource`, over ws:// and over wss://
+  through the server's own TLS listener: one source's requests past its
+  share are answered 503 at once, a request from another source still
+  reaches the `Authenticator`, and the source is asked again once its
+  decisions returned. It fails at v0.7.0.
+- `TestAuthenticatorBudget` sends each station from its own source, so
+  that the budget, not one source's share, is what refuses.
+
+### Documentation
+
+- `WithMaxStations`; API_SERVER.md, SECURITY.md (admission budget),
+  LIMITATIONS.md: behind a reverse proxy `RemoteAddr` is the proxy's, so
+  the share limits the proxy as a whole; limit per client in front.
+  TESTING.md.
+
+## Verification
+
+- `make check`.
+- gorelease against v0.7.0: no API changes; v0.7.1 is a valid version.
+
+---
+
 ## v0.7.0
 
 **Date:** 2026-12-04

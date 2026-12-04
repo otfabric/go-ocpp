@@ -150,6 +150,13 @@ For both:
   `ConnInfo` as established at admission: `StationID` is the admitted
   identity, `SessionID` is the library's, `RemoteAddr` is the network
   peer's (a proxy's, behind one) and proves nothing.
+- Admission budget: at most `WithMaxStations` requests wait for the
+  authenticator, and one source (an IPv4 address, or an IPv6 /64, of the
+  network peer) at most an eighth of them; past either the request is
+  refused with HTTP 503 without asking. Behind a reverse proxy the source
+  is the proxy, so the share then limits all stations behind it together:
+  the application should limit per client in the proxy, in front of the
+  server.
 - Goroutine and holds: the authenticator runs on the station's HTTP
   request goroutine, with the request's context, holding no lock of the
   server's. The message authorizer runs for an incoming message on the

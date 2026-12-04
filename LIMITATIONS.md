@@ -126,9 +126,16 @@ not decide, and what they leave to the application:
   application ends a session to end its admission.
 - **An `Authenticator` that ignores its context holds its request.** Its
   context ends at `WithHandshakeTimeout`, but Go cannot stop it: its
-  request's goroutine and its place in the `WithMaxStations` budget stay
-  taken until it returns, and while every place is taken new stations are
-  refused with HTTP 503.
+  request's goroutine and its place in the `WithMaxStations` budget, and in
+  its source's share of it, stay taken until it returns; while the places
+  are taken new stations, or new stations of that source, are refused with
+  HTTP 503.
+- **Behind a reverse proxy, a source is the proxy.** The share of one
+  source (an IPv4 address, or an IPv6 /64) in the requests waiting for the
+  `Authenticator`, and in the TLS handshakes, is counted by the network
+  peer: behind a proxy every station has the proxy's address, so the share
+  limits the proxy as a whole. Put a limit per client in the proxy, or in
+  front of a mounted `Server`.
 - **A `tls.Config` callback that ignores its context holds its place.**
   With `WithTLS` on its own listener the server counts the TLS handshakes
   (`WithMaxStations`, an eighth per source) and closes the connection at
