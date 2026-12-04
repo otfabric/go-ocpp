@@ -18,14 +18,20 @@ application code outside internal locks). The client's state handler, its
 longer run with the client's lock held: a state handler that called `Send`
 or `SetReconnect`, or a metrics callback that called the client,
 deadlocked the whole client, `Close` included. They are now reported after
-the lock is released, in order, one call at a time. No API changes; no
-dependency changes; the policy pin stays at 1.7.
+the lock is released, in order, one call at a time. The server applies
+`WithMaxStations` to stations whose `Authenticator` has not yet returned,
+and ends the `Authenticator`'s context at `WithHandshakeTimeout`. No API
+changes; no dependency changes; the policy pin stays at 1.7.
 
 Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-ocpp.md)):
-closed: OCPP-1 (priority P0). Still open: OCPP-2 to OCPP-8; in particular
-a blocking frame observer or log handler on a connection's reader or
-writer (OCPP-3), and the bounded, counted wait for a state handler that
-blocks on the goroutine of `Connect` (OCPP-3, OCPP-7).
+closed: OCPP-1 and OCPP-6 (priority P0), OCPP-6 with the fix the
+assessment gives (a counted budget for pending authentications and a
+deadline on the `Authenticator`); the `WithTLS` callbacks, which run in
+net/http's handshake before the server sees the request, stay outside the
+budget (LIMITATIONS.md). Still open: OCPP-2 to OCPP-5, OCPP-7 and OCPP-8;
+in particular a blocking frame observer or log handler on a connection's
+reader or writer (OCPP-3), and the bounded, counted wait for a state
+handler that blocks on the goroutine of `Connect` (OCPP-3, OCPP-7).
 
 ## Changes
 
@@ -63,8 +69,25 @@ do not set a state handler.
   an error wrapping `ocpp.ErrConnectFailed` and `ocpp.ErrHandlerPanic`).
   Before, it left the client's lock held.
 
+### Fixed
+
+- The server counts the requests that wait for its `Authenticator`. At
+  `WithMaxStations` such requests, the next station is refused with HTTP
+  503 (`ErrStationLimit`) without asking the `Authenticator`. A request
+  keeps its place until the `Authenticator` returns, also by panic or
+  `runtime.Goexit`.
+- The `Authenticator`'s context ends at `WithHandshakeTimeout` (10 s by
+  default) after it is called, also when the application runs its own
+  `http.Server`; an allow returned after that refuses with HTTP 503
+  (`ocpp.ErrDecisionEnded`), as an allow after the station left already
+  did. Before, the context ended only when the station's request did.
+
 ### Tests
 
+- `e2e`: `TestAuthenticatorBudget` (C5: with the budget taken, the next
+  station gets HTTP 503 at once, the `Authenticator` is not asked, and an
+  admitted session is served) and `TestAuthenticatorDeadline` (C1: the
+  context's deadline, and a late allow refused). Both fail at v0.6.0.
 - `e2e`: `TestStateHandlerCallsTheClient` (C2, C3),
   `TestStateHandlerCallsClose` (C4), `TestStateHandlerBlocks` (C1, C11),
   `TestStateHandlerBacklogIsBounded` (C5), `TestStateHandlerGoexit` (C10),
@@ -89,6 +112,8 @@ do not set a state handler.
   `Client.Done`, `Client.Err`, `ocpp.Metrics`; API_CLIENT.md,
   OBSERVABILITY.md, LIMITATIONS.md, ARCHITECTURE.md, TESTING.md (the
   state handler's C rows). docs/api regenerated.
+- `server.Authenticator`, `WithMaxStations`, `WithHandshakeTimeout`,
+  `ErrStationLimit`; API_SERVER.md, LIMITATIONS.md.
 - New: docs/upgrading.md.
 
 ## Verification

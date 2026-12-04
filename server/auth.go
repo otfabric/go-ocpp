@@ -63,7 +63,12 @@ func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 // and the error is logged but not sent.
 //
 // Authenticate is called on the goroutine of the station's HTTP request,
-// for several stations at once; it may block, within the request's context.
+// for several stations at once: at most WithMaxStations at a time, after
+// which a station is refused with HTTP 503 without asking it. Its context
+// ends when the station leaves or WithHandshakeTimeout after it is called;
+// it may block within it. An allow returned after the context ended
+// refuses with HTTP 503. One that does not return keeps its place in that
+// count until it does.
 // The server does not recover it: when it does not return normally, the
 // HTTP server that runs the request does, and the station is not admitted.
 type Authenticator interface {

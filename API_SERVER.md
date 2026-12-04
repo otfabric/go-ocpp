@@ -129,11 +129,11 @@ For each upgrade request, in this order:
 | Version: the first subprotocol of the station's offer that has a handler | (decided here, refused below) | |
 | 2.x identity rules: identifierString, at most 48 characters, no ":" (2.x Part 4 §3.1.1) | HTTP 400 | `ErrInvalidIdentity` |
 | Origin header of another host (browsers), unless `WithOriginPatterns` | HTTP 403 | `ErrOriginRefused` |
-| Authentication (`Authenticator`) | `ErrUnknownStation`: HTTP 404; a `*StatusError`: its code; any other error: HTTP 401 with `WWW-Authenticate`; a panic or `runtime.Goexit`: HTTP 500; an allow after the station's request ended or after `Shutdown` began: HTTP 503 | `ErrNotAuthenticated` and the authenticator's error (and `ocpp.ErrHandlerPanic`); `ocpp.ErrDecisionEnded` for the late allow |
+| Authentication (`Authenticator`) | `ErrUnknownStation`: HTTP 404; a `*StatusError`: its code; any other error: HTTP 401 with `WWW-Authenticate`; a panic or `runtime.Goexit`: HTTP 500; an allow after the station's request ended, after the handshake timeout or after `Shutdown` began: HTTP 503 | `ErrNotAuthenticated` and the authenticator's error (and `ocpp.ErrHandlerPanic`); `ocpp.ErrDecisionEnded` for the late allow |
 | No subprotocol in common | the handshake completes without a subprotocol and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2) | `ocpp.ErrUnsupportedVersion` |
 | Shutting down | HTTP 503 | `ocpp.ErrClosed` |
 | Same identity connected, `RejectNew` | HTTP 409 | `ErrAlreadyConnected` |
-| `WithMaxStations` reached | HTTP 503 | `ErrStationLimit` |
+| `WithMaxStations` reached, by sessions or by requests waiting for the `Authenticator` | HTTP 503 | `ErrStationLimit` |
 | WebSocket upgrade, compression accepted when offered | — | the upgrade's error |
 
 Every refusal is logged at Warn (a failed authenticator at Error, with
@@ -203,15 +203,18 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   the application decides who a station is, the library applies the
   decision before the upgrade. It runs on the goroutine of the station's
   HTTP request, for several stations at once, holding nothing of the
-  server's (no lock; the request counts toward neither `WithMaxStations`
-  nor a session), with the request's context, which ends when the station
-  leaves. `ConnectRequest` is the station's claim: `StationID` from the URL,
+  server's (no lock), within a budget and a deadline: at most
+  `WithMaxStations` requests wait for it at a time, and the next is refused
+  with HTTP 503 (`ErrStationLimit`) without asking it; its context ends when
+  the station leaves or `WithHandshakeTimeout` after it is called. One that
+  does not return keeps its place in that budget until it does. `ConnectRequest` is the station's claim: `StationID` from the URL,
   the Basic credentials, the TLS state and the request.
 - When it does not return normally it refuses: a panic is recovered, logged
   at Error with its stack, and answered with HTTP 500; a `runtime.Goexit`
   refuses the same way and ends the request's goroutine (the HTTP server
-  closes the connection). An allow returned after the station's request
-  ended, or after `Shutdown` or `Close` began, refuses with 503
+  closes the connection). An allow returned after its context ended (the
+  station's request, or the handshake timeout), or after `Shutdown` or
+  `Close` began, refuses with 503
   (`ocpp.ErrDecisionEnded`). Each decision is reported to
   `WithDecisionObserver` with `Info.StationID` and `Info.RemoteAddr`.
 - What it grants: one session for the identity, which lasts until the
@@ -234,9 +237,9 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
 | `WithTLS(cfg)` | none | TLS for `ListenAndServe` and `Serve` (profiles 2 and 3; `ClientAuth`, `ClientCAs` for 3) |
 | `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request. An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on, and is removed and reported when it ends; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
 | `WithReplacePolicy(p)` | `ReplaceExisting` | Or `RejectNew` (HTTP 409) |
-| `WithMaxStations(n)` | 10 000 | Simultaneous sessions; then HTTP 503 |
+| `WithMaxStations(n)` | 10 000 | Simultaneous sessions, and requests waiting for the `Authenticator`; then HTTP 503 |
 | `WithOriginPatterns(p...)` | none | Hosts besides the server's own that a browser's Origin may name |
-| `WithHandshakeTimeout(d)` | 10 s | Reading the request headers, and an idle connection that was not upgraded (own listener only) |
+| `WithHandshakeTimeout(d)` | 10 s | The `Authenticator`'s context; reading the request headers, and an idle connection that was not upgraded (own listener only) |
 | `WithResponseTimeout(d)` | 30 s | Wait for a station's response |
 | `WithWriteTimeout(d)` | 10 s | Writing one message to a station; then its connection is lost |
 | `WithPingInterval(d)` | off | WebSocket ping to every station every `d`; no pong within `d` loses the connection. A ping is not counted while reading waits for room in the station's incoming queue (16 messages behind a slow handler or the rate limit) |
@@ -302,4 +305,4 @@ The library itself needs no shared state, so instances are independent.
 | typed call functions on a session | as `Session.Call`, and `*ocpp.ValidationError`, `ocpp.ErrWrongDirection`, `ocpp.ErrUnsupportedVersion` |
 | `Session.Send` | `ocpp.ErrUnsupportedVersion`, `ocpp.ErrClosed`, `ocpp.ErrConnectionLost`, `ctx.Err()`, `ocpp.ErrNotAuthorized` |
 | `Session.Err` | nil while connected; `ocpp.ErrClosed`, `server.ErrReplaced`, or an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the station sent a close frame: `Normal()` when it closed on purpose) |
-| `Authenticator` results | `ErrUnknownStation` → 404, `*StatusError` → its code, any other error → 401, a panic or `runtime.Goexit` → 500, an allow after the request ended or `Shutdown` began → 503; `OnConnectFailed` gets `ErrNotAuthenticated` wrapping the error |
+| `Authenticator` results | `ErrUnknownStation` → 404, `*StatusError` → its code, any other error → 401, a panic or `runtime.Goexit` → 500, an allow after the request ended, the handshake timeout or `Shutdown` began → 503; `OnConnectFailed` gets `ErrNotAuthenticated` wrapping the error |

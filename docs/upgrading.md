@@ -40,3 +40,19 @@ What to do:
   the changes after it wait (at most 16, then `Connect` fails with
   `ocpp.ErrBusy`). Keep it short, or hand the work to a goroutine of your
   own.
+
+## v0.7.0: the server's Authenticator has a budget and a deadline
+
+What changed: the server counts the requests whose `Authenticator` has not
+returned against `WithMaxStations`, and refuses the next station with HTTP
+503 (`ErrStationLimit`) while they fill it. The `Authenticator`'s context
+ends at `WithHandshakeTimeout` (10 s by default) after it is called; an
+allow returned after that is refused with HTTP 503.
+
+What to do:
+
+- An `Authenticator` that can take longer than `WithHandshakeTimeout`:
+  raise the timeout, or make it answer within it (a cache, a timeout of
+  its own on the lookup).
+- An `Authenticator` should return when its context ends: until it
+  returns, its request keeps its place in the budget.

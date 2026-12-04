@@ -104,8 +104,9 @@ func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, er
 	return func(o *options) { o.onConnect, o.onDisconnect = onConnect, onDisconnect }
 }
 
-// WithMaxStations limits the number of simultaneous sessions. Further
-// connections are refused with HTTP 503.
+// WithMaxStations limits the number of simultaneous sessions, and the
+// number of stations whose Authenticator has not yet returned. Further
+// connections are refused with HTTP 503 (ErrStationLimit).
 func WithMaxStations(n int) Option { return func(o *options) { o.maxStations = n } }
 
 // WithReplacePolicy sets the policy for a second connection with the same
@@ -126,7 +127,8 @@ func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l 
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
 // WithHandshakeTimeout bounds reading the HTTP request headers when the
-// server listens itself (ListenAndServe, Serve).
+// server listens itself (ListenAndServe, Serve), and the context of the
+// Authenticator, whoever listens.
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *options) { o.handshakeTimeout = d }
 }

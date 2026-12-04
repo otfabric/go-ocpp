@@ -43,7 +43,8 @@ var (
 	// ErrAlreadyConnected: RejectNew, and the identity has a session or a
 	// connection being admitted (HTTP 409).
 	ErrAlreadyConnected = errors.New("ocpp: station already connected")
-	// ErrStationLimit: WithMaxStations sessions exist (HTTP 503).
+	// ErrStationLimit: WithMaxStations sessions exist, or WithMaxStations
+	// stations wait for the Authenticator (HTTP 503).
 	ErrStationLimit = errors.New("ocpp: station limit reached")
 )
 ```
@@ -80,7 +81,7 @@ type Authenticator interface {
 
 Authenticator decides whether a station may connect. It runs before the WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401, and the error is logged but not sent.
 
-Authenticate is called on the goroutine of the station's HTTP request, for several stations at once; it may block, within the request's context. The server does not recover it: when it does not return normally, the HTTP server that runs the request does, and the station is not admitted.
+Authenticate is called on the goroutine of the station's HTTP request, for several stations at once: at most WithMaxStations at a time, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves or WithHandshakeTimeout after it is called; it may block within it. An allow returned after the context ended refuses with HTTP 503. One that does not return keeps its place in that count until it does. The server does not recover it: when it does not return normally, the HTTP server that runs the request does, and the station is not admitted.
 
 #### func AnyOf
 
@@ -210,7 +211,7 @@ WithHandlerInterceptor wraps the handling of every CALL from a station.
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds reading the HTTP request headers when the server listens itself (ListenAndServe, Serve).
+WithHandshakeTimeout bounds reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator, whoever listens.
 
 #### func WithIncomingRateLimit
 
@@ -258,7 +259,7 @@ WithMaxQueuedCalls sets how many calls to one station may wait for the outgoing 
 func WithMaxStations(n int) Option
 ```
 
-WithMaxStations limits the number of simultaneous sessions. Further connections are refused with HTTP 503.
+WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned. Further connections are refused with HTTP 503 (ErrStationLimit).
 
 #### func WithMessageAuthorizer
 
@@ -418,6 +419,10 @@ type Server struct {
 
 	// connections past the checks, not yet registered
 	// the same, by identity
+	// deciding counts the requests whose Authenticator has not returned.
+	// It is taken before the Authenticator runs and released when it
+	// returns, also by panic or runtime.Goexit; at WithMaxStations a request
+	// is refused with HTTP 503 before the Authenticator is asked.
 
 }
 ```
