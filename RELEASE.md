@@ -5,6 +5,100 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.7.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.6.0
+
+## Summary
+
+A minor release for otfabric/engineering policy 1.8 (CONC-R01, CONC-R02:
+application code outside internal locks). The client's state handler, its
+`Metrics.OnConnect` and `OnDisconnect` and its "connected" log line no
+longer run with the client's lock held: a state handler that called `Send`
+or `SetReconnect`, or a metrics callback that called the client,
+deadlocked the whole client, `Close` included. They are now reported after
+the lock is released, in order, one call at a time. No API changes; no
+dependency changes; the policy pin stays at 1.7.
+
+Policy 1.8 findings ([gap assessment](https://github.com/otfabric/engineering/blob/main/audit/reviews/policy-1.8/go-ocpp.md)):
+closed: OCPP-1 (priority P0). Still open: OCPP-2 to OCPP-8; in particular
+a blocking frame observer or log handler on a connection's reader or
+writer (OCPP-3), and the bounded, counted wait for a state handler that
+blocks on the goroutine of `Connect` (OCPP-3, OCPP-7).
+
+## Changes
+
+### Breaking
+
+No exported identifier changes. The contract of `client.WithStateHandler`
+changes; [docs/upgrading.md](docs/upgrading.md) says what to check. Among
+the organisation's dependants, ocppctl and ocpp-interop's go-ocpp adapter
+do not set a state handler.
+
+- The state handler, `Metrics.OnConnect` and `Metrics.OnDisconnect` of the
+  client run without the client's lock, after the change they report. They
+  may call the client: `Call`, `Send`, `SetReconnect`, `Connect` and
+  `Close`. Before, they ran with the lock held, and every such call but
+  `Call` deadlocked.
+- They may run on another goroutine than the one that made the change:
+  the goroutine of `Connect` or `Close` reports unless a report is already
+  running, whose goroutine then reports next; the supervisor's changes (a
+  lost connection, a redial) are reported from a goroutine of the library.
+  Calls never overlap, and the order is the order of the changes.
+- `State` and `Err` read in the state handler are the client's current
+  values, which may be later than the change reported; the handler's
+  arguments are the change.
+- `Connect` fails at once with an error wrapping `ocpp.ErrConnectFailed`
+  and `ocpp.ErrBusy` while another `Connect` reports Connecting (a
+  `Connect` from the state handler, which would otherwise wait for a dial
+  that waits for the handler), and while 16 changes wait for a state
+  handler that does not return.
+- `Close` does not wait for a state handler running on another goroutine,
+  and reports `Closed` after it; `Done` does not wait for it either.
+- A `runtime.Goexit` in the state handler or in `OnConnect` or
+  `OnDisconnect` ends only the goroutine it runs on; the next changes are
+  reported from a goroutine of the library. A `Connect` whose goroutine it
+  ends while reporting Connecting is reported as failed (Disconnected, with
+  an error wrapping `ocpp.ErrConnectFailed` and `ocpp.ErrHandlerPanic`).
+  Before, it left the client's lock held.
+
+### Tests
+
+- `e2e`: `TestStateHandlerCallsTheClient` (C2, C3),
+  `TestStateHandlerCallsClose` (C4), `TestStateHandlerBlocks` (C1, C11),
+  `TestStateHandlerBacklogIsBounded` (C5), `TestStateHandlerGoexit` (C10),
+  `TestStateHandlerClosesWhileConnecting` (C4: Close from the report of
+  Connecting fails that Connect with `ErrClosed`, without a dial) and
+  `TestStateHandlerSupervisorBacklog` (C5: the supervisor waits to record
+  a loss while 16 changes wait, until the handler returns or Close).
+  Each waits for events, never for a fixed time. At v0.6.0 the first four
+  deadlock.
+- `e2e` `TestClientDoneAndErr` and `TestClientDoneWhileReconnecting`
+  compare `Err` in the state handler with the change's error only while
+  the state is still the one reported.
+- `e2e` `TestMessageAuthorizerRefuseAllSweep` waits for the server's
+  `OnConnect` before it joins decisions to it, and `internal/engine`
+  `TestDispatcherGoexitAndPanic` waits for the dispatcher to mark itself
+  idle after its answer is written; each failed about once in 300 runs at
+  v0.6.0 under load.
+
+### Documentation
+
+- `client.WithStateHandler`, `Client.Connect`, `Client.Close`,
+  `Client.Done`, `Client.Err`, `ocpp.Metrics`; API_CLIENT.md,
+  OBSERVABILITY.md, LIMITATIONS.md, ARCHITECTURE.md, TESTING.md (the
+  state handler's C rows). docs/api regenerated.
+- New: docs/upgrading.md.
+
+## Verification
+
+- `make check` (Go 1.27.4; `make test-min` on Go 1.26.0).
+- gorelease against v0.6.0: no API changes; v0.7.0 is a valid version.
+  The change is behavioural (above).
+
+---
+
 ## v0.6.0
 
 **Date:** 2026-11-29

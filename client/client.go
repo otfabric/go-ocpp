@@ -43,7 +43,7 @@ type Client struct {
 
 	mu sync.Mutex
 	// state and version are written under mu and read without it, so that
-	// the state handler, which runs under mu, may read them.
+	// the state handler may read them while another goroutine holds mu.
 	state   atomic.Uint32 // ocpp.State
 	version atomic.Uint32 // ocpp.Version
 	// stateErr is the error of the last state change; changed is closed
@@ -63,6 +63,49 @@ type Client struct {
 	// SetReconnect(nil); nil until then.
 	redial    *Reconnect
 	superDone chan struct{} // closed when the supervisor has exited; nil if none
+
+	// The state changes and connection facts not yet reported to the
+	// application (the state handler, Metrics.OnConnect and OnDisconnect,
+	// the "connected" log line), in the order they happened. They are
+	// recorded under mu and reported after it is released, never with mu
+	// held, by one goroutine at a time: the one that holds the delivery
+	// token (delivering). Whoever records a change and finds no delivery
+	// running takes the token and reports; a change recorded while one
+	// runs, a change the state handler makes included, is only appended,
+	// and the running delivery reports it after what precedes it.
+	events     []event
+	delivering bool
+	// quiet is closed when the last recorded event has been reported and
+	// nobody holds the token; nil while nothing is pending.
+	quiet chan struct{}
+	// reporting is set while a Connect reports Connecting before it dials:
+	// a Connect that finds it fails at once with ErrBusy instead of
+	// waiting for a dial that may wait for the state handler that called
+	// it.
+	reporting bool
+}
+
+// maxUndelivered bounds the events waiting to be reported while the state
+// handler or a connection metric does not return: a Connect that would add
+// to a full queue fails with ErrBusy, and the supervisor waits until it is
+// reported before it reports the next lost connection (or Close).
+const maxUndelivered = 16
+
+// eventKind says what an event reports.
+type eventKind uint8
+
+const (
+	eventState      eventKind = iota // the state handler
+	eventConnect                     // Metrics.OnConnect and the "connected" log line
+	eventDisconnect                  // Metrics.OnDisconnect
+)
+
+// event is one recorded fact, owned by the queue: plain values only.
+type event struct {
+	kind  eventKind
+	state ocpp.State
+	err   error
+	info  ocpp.ConnInfo
 }
 
 // New returns a client for the CSMS endpoint url. The station identity is
@@ -287,7 +330,9 @@ func (c *Client) State() ocpp.State {
 // closed when the call of Close that closes returns, or, when that call
 // ran while a handler was running (from a handler, for one), once that
 // handler and the goroutines behind it have returned. Functions registered
-// with ocpp.AfterResponse are not waited for. A lost connection does not
+// with ocpp.AfterResponse are not waited for, and neither is a state
+// handler or connection metric running on another goroutine
+// (WithStateHandler). A lost connection does not
 // close it: the client can connect again, by itself with WithReconnect;
 // State and Err say how it stands.
 func (c *Client) Done() <-chan struct{} { return c.doneCh }
@@ -300,7 +345,9 @@ func (c *Client) Done() <-chan struct{} { return c.doneCh }
 // an error wrapping ocpp.ErrConnectionLost after a lost connection (with
 // an *ocpp.CloseError when the CSMS sent a close frame), or the error of
 // the Connect that failed, wrapping ocpp.ErrConnectFailed. Err does not
-// take the client's lock, so the state handler may call it.
+// take the client's lock, so the state handler may call it; there it is the
+// current error, which may be that of a later change than the one being
+// reported.
 func (c *Client) Err() error {
 	if p := c.lastErr.Load(); p != nil {
 		return *p
@@ -314,7 +361,12 @@ func (c *Client) Err() error {
 // Connect on a connected client does nothing. While another Connect, or a
 // redial of WithReconnect, is in progress, Connect waits for it, until ctx
 // ends: it returns nil once the connection is open, or the other Connect's
-// error. Close ends a Connect in progress with ocpp.ErrClosed.
+// error. Close ends a Connect in progress with ocpp.ErrClosed. Connect
+// reports Connecting, and then the outcome, to the state handler on its own
+// goroutine, unless the handler is already running (WithStateHandler).
+// While another Connect reports Connecting, or while 16 state changes wait
+// for a state handler that does not return, Connect fails at once with an
+// error wrapping ocpp.ErrConnectFailed and ocpp.ErrBusy.
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	switch {
@@ -324,18 +376,45 @@ func (c *Client) Connect(ctx context.Context) error {
 	case c.State() == ocpp.Connected:
 		c.mu.Unlock()
 		return nil
+	case c.State() == ocpp.Connecting && c.reporting:
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %w: another Connect is reporting the Connecting state", ocpp.ErrConnectFailed, ocpp.ErrBusy)
 	case c.State() == ocpp.Connecting:
 		return c.waitConnectingLocked(ctx)
+	case len(c.events) >= maxUndelivered:
+		n := len(c.events)
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %w: %d state changes are not yet reported", ocpp.ErrConnectFailed, ocpp.ErrBusy, n)
 	}
 	c.setStateLocked(ocpp.Connecting, nil)
+	c.reporting = true
 	c.mu.Unlock()
+
+	// Connecting is reported before the dial. A state handler that ends
+	// this goroutine with runtime.Goexit ends the attempt: it is reported
+	// as failed, so that no Connect waits for it.
+	reported := false
+	defer func() {
+		if !reported {
+			c.abandonAttempt()
+		}
+	}()
+	c.flush()
+	c.mu.Lock()
+	c.reporting = false
+	closed := c.closed
+	c.mu.Unlock()
+	reported = true
+	if closed {
+		return ocpp.ErrClosed
+	}
 
 	dctx, cancel := c.untilClosed(ctx)
 	ep, v, err := c.dial(dctx)
 	cancel()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		if ep != nil {
 			go func() { _ = ep.Close() }()
 		}
@@ -343,6 +422,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 	if err != nil {
 		c.setStateLocked(ocpp.Disconnected, err)
+		c.mu.Unlock()
+		c.flush()
 		return err
 	}
 	c.attachLocked(ep, v)
@@ -351,7 +432,22 @@ func (c *Client) Connect(ctx context.Context) error {
 	// The supervisor outlives Connect: it keeps the values of ctx but not
 	// its cancellation or deadline.
 	go c.supervise(context.WithoutCancel(ctx), ep, done)
+	c.mu.Unlock()
+	c.flush()
 	return nil
+}
+
+// abandonAttempt ends a Connect whose goroutine a state handler ended with
+// runtime.Goexit while it reported Connecting: the attempt is reported as
+// failed, by a goroutine of the library.
+func (c *Client) abandonAttempt() {
+	c.mu.Lock()
+	c.reporting = false
+	if !c.closed && c.State() == ocpp.Connecting {
+		c.setStateLocked(ocpp.Disconnected, fmt.Errorf("%w: %w: the state handler ended the goroutine of Connect", ocpp.ErrConnectFailed, ocpp.ErrHandlerPanic))
+	}
+	c.mu.Unlock()
+	c.deliverAsync()
 }
 
 // waitConnectingLocked waits, with c.mu held and returning with it
@@ -393,12 +489,13 @@ func (c *Client) untilClosed(parent context.Context) (context.Context, context.C
 	return ctx, cancel
 }
 
+// attachLocked makes ep the client's connection. What it reports is
+// recorded and reported once c.mu is released.
 func (c *Client) attachLocked(ep *engine.Endpoint, v ocpp.Version) {
 	c.ep = ep
 	c.version.Store(uint32(v))
 	ep.Start()
-	c.o.metrics.OnConnect(ep.Info())
-	c.log.Info("connected", "ocpp_version", v.String())
+	c.recordLocked(event{kind: eventConnect, info: ep.Info()})
 	c.setStateLocked(ocpp.Connected, nil)
 }
 
@@ -478,6 +575,11 @@ func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan 
 			<-ep.Done()
 			return
 		}
+		// While the state handler does not return, the changes it has not
+		// been told of are bounded: the loss is reported once they are.
+		if !c.waitReported() {
+			return
+		}
 		cause := ep.Err()
 		c.mu.Lock()
 		if c.closed {
@@ -485,14 +587,16 @@ func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan 
 			return
 		}
 		c.ep = nil
-		c.o.metrics.OnDisconnect(ep.Info(), cause)
+		c.recordLocked(event{kind: eventDisconnect, info: ep.Info(), err: cause})
 		c.setStateLocked(ocpp.Disconnected, cause)
 		if c.o.reconnect == nil {
 			c.mu.Unlock()
+			c.deliverAsync()
 			return
 		}
 		c.setStateLocked(ocpp.Connecting, nil)
 		c.mu.Unlock()
+		c.deliverAsync()
 
 		for attempt := 1; ; attempt++ {
 			select {
@@ -516,6 +620,7 @@ func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan 
 				c.attachLocked(next, v)
 				ep = next
 				c.mu.Unlock()
+				c.deliverAsync()
 				break
 			}
 			c.mu.Unlock()
@@ -580,9 +685,10 @@ func (c *Client) SetReconnect(r *Reconnect) error {
 	return nil
 }
 
-// setStateLocked records a state change and reports it. Every caller
-// changes the state: the transitions are Disconnected → Connecting →
-// Connected → Disconnected (→ Connecting …), and any → Closed once.
+// setStateLocked records a state change, to be reported to the state
+// handler after c.mu is released. Every caller changes the state: the
+// transitions are Disconnected → Connecting → Connected → Disconnected (→
+// Connecting …), and any → Closed once.
 func (c *Client) setStateLocked(s ocpp.State, err error) {
 	last := err
 	if s == ocpp.Closed {
@@ -593,8 +699,119 @@ func (c *Client) setStateLocked(s ocpp.State, err error) {
 	c.stateErr = err
 	close(c.changed)
 	c.changed = make(chan struct{})
-	if h := c.o.stateHandler; h != nil {
-		hooks.Call(c.log, "state handler", func() { h(s, err) })
+	c.recordLocked(event{kind: eventState, state: s, err: err})
+}
+
+// recordLocked appends ev to what is to be reported. The caller reports it
+// after releasing c.mu, with flush or deliverAsync.
+func (c *Client) recordLocked(ev event) {
+	c.events = append(c.events, ev)
+	if c.quiet == nil {
+		c.quiet = make(chan struct{})
+	}
+}
+
+// flush reports the recorded events on the calling goroutine, unless a
+// delivery is already running: that one reports them, in order, after what
+// it is reporting. c.mu must not be held.
+func (c *Client) flush() {
+	if c.takeToken() {
+		c.deliver()
+	}
+}
+
+// deliverAsync reports the recorded events on a goroutine of the library,
+// unless a delivery is already running. The supervisor uses it, so that
+// application code never runs on it.
+func (c *Client) deliverAsync() {
+	if c.takeToken() {
+		go c.deliver()
+	}
+}
+
+// takeToken takes the delivery token when events are waiting and nobody
+// holds it.
+func (c *Client) takeToken() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.delivering || len(c.events) == 0 {
+		return false
+	}
+	c.delivering = true
+	return true
+}
+
+// deliver reports the recorded events in order, one at a time, with c.mu
+// released during each, until none is left; the caller holds the token. A
+// panic is recovered where the callback is called. A callback that ends the
+// goroutine with runtime.Goexit passes the token, with what is left, to a
+// new goroutine of the library.
+func (c *Client) deliver() {
+	returned := false
+	defer func() {
+		if !returned {
+			c.handOff()
+		}
+	}()
+	for {
+		c.mu.Lock()
+		if len(c.events) == 0 {
+			c.delivering = false
+			close(c.quiet)
+			c.quiet = nil
+			c.mu.Unlock()
+			returned = true
+			return
+		}
+		ev := c.events[0]
+		c.events[0] = event{}
+		c.events = c.events[1:]
+		c.mu.Unlock()
+		c.report(ev)
+	}
+}
+
+// handOff passes the delivery token to a new goroutine after a callback
+// ended the one that held it with runtime.Goexit.
+func (c *Client) handOff() {
+	go func() {
+		hooks.Call(c.log, "logger", func() {
+			c.log.Error("a state handler or connection metric called runtime.Goexit; the next state changes are reported from another goroutine")
+		})
+		c.deliver()
+	}()
+}
+
+// report calls the application's code for one event.
+func (c *Client) report(ev event) {
+	switch ev.kind {
+	case eventConnect:
+		c.o.metrics.OnConnect(ev.info)
+		hooks.Call(c.log, "logger", func() { c.log.Info("connected", "ocpp_version", ev.info.Version.String()) })
+	case eventDisconnect:
+		c.o.metrics.OnDisconnect(ev.info, ev.err)
+	default:
+		if h := c.o.stateHandler; h != nil {
+			hooks.Call(c.log, "state handler", func() { h(ev.state, ev.err) })
+		}
+	}
+}
+
+// waitReported waits, when maxUndelivered events wait to be reported,
+// until they are, or until Close. It reports false after Close.
+func (c *Client) waitReported() bool {
+	c.mu.Lock()
+	q := c.quiet
+	full := len(c.events) >= maxUndelivered
+	c.mu.Unlock()
+	if !full {
+		return true
+	}
+	select {
+	case <-q:
+		return true
+	case <-c.closeCh:
+		return false
 	}
 }
 
@@ -642,7 +859,10 @@ func (c *Client) Send(ctx context.Context, action string, req any) error {
 // functions registered with ocpp.AfterResponse, which may call it. Every
 // other call, during or after that one, returns nil at once and does
 // nothing. Done is closed once everything the closing call waits for, or
-// would wait for outside a handler, has returned.
+// would wait for outside a handler, has returned. Close reports Closed to
+// the state handler on its own goroutine unless the handler is running,
+// from Close's caller or another goroutine: then Closed is reported after
+// that call, and Close does not wait for it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -664,20 +884,25 @@ func (c *Client) Close() error {
 	}
 	c.mu.Lock()
 	if ep != nil && c.State() == ocpp.Connected {
-		c.o.metrics.OnDisconnect(ep.Info(), nil)
+		c.recordLocked(event{kind: eventDisconnect, info: ep.Info()})
 	}
 	c.setStateLocked(ocpp.Closed, nil)
 	c.mu.Unlock()
-	if done != nil && inHandler {
-		// The supervisor ends after the handler that is running, and the
-		// dispatcher with it.
-		go func() {
-			<-done
+	// Done does not wait for the state handler: it is closed also when a
+	// state handler ends this goroutine with runtime.Goexit.
+	defer func() {
+		if done != nil && inHandler {
+			// The supervisor ends after the handler that is running, and the
+			// dispatcher with it.
+			go func() {
+				<-done
+				close(c.doneCh)
+			}()
+		} else {
 			close(c.doneCh)
-		}()
-	} else {
-		close(c.doneCh)
-	}
+		}
+	}()
+	c.flush()
 	return nil
 }
 

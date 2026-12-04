@@ -92,7 +92,7 @@ const (
 | `Shutdown` | Graceful close: new calls fail with `ErrClosed` and CALLs from the CSMS that have not started are no longer dispatched; it waits until what is in flight is done (calls already made have their answers, handlers that have started have answered, every queued frame, SENDs and answers included, is written), then `Close`. Returns `ctx.Err()` if ctx ends first (closed anyway). Called from a handler it waits for that handler, so until ctx ends: from a handler, use `Close`, or `Shutdown` in `ocpp.AfterResponse` (a station that accepts a Reset and restarts). |
 | `SetReconnect` | Changes the back-off from the next attempt on, for a CSMS that sets the RetryBackOff variables (2.x OCPPCommCtrlr); nil stops reconnecting after the next loss. |
 | `Done` | Closed when the client has ended: `Close` or `Shutdown` has closed it and the connection's reader, writer, pinger and dispatcher and the redialling supervisor have returned. It is closed when the `Close` that closes returns; when that `Close` ran while a handler was running (from a handler, for one), once that handler and the goroutines behind it have returned. Not for functions registered with `ocpp.AfterResponse`. A lost connection does not close it: the client can connect again. |
-| `Err` | The error of the last state change, the one the state handler is given: nil before the first `Connect` and while connecting or connected; while `Disconnected`, an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the CSMS sent a close frame) or the failed `Connect`'s error (wrapping `ocpp.ErrConnectFailed`); `ocpp.ErrClosed` from the moment `Close` sets `Closed`, and so after `Done` is closed. It does not take the client's lock: the state handler may call it. |
+| `Err` | The error of the last state change (the state handler is given each change's error): nil before the first `Connect` and while connecting or connected; while `Disconnected`, an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the CSMS sent a close frame) or the failed `Connect`'s error (wrapping `ocpp.ErrConnectFailed`); `ocpp.ErrClosed` from the moment `Close` sets `Closed`, and so after `Done` is closed. It does not take the client's lock: the state handler may call it. |
 
 ## Options
 
@@ -107,7 +107,7 @@ const (
 | `WithInsecureTransport()` | off | Allow `ws://` |
 | `WithCompression()` | off | Offer RFC 7692 compression (2.x CSMSs must support it); `ConnInfo.Compression` says whether the CSMS accepted it |
 | `WithReconnect(Reconnect{…})` | off | Redial after a lost connection with the back-off of 2.x Part 4 §5.4; see `DefaultReconnect()` |
-| `WithStateHandler(f)` | none | Called on every state change with its cause, with the client's lock held; may read `State`, `Version`, `ID` and `Err`; must not block or call `Close`, `Connect` or `Call`. A panic is recovered and logged; it must not call `runtime.Goexit`, which leaves the lock held |
+| `WithStateHandler(f)` | none | Called on every state change with its cause, after the change and without the client's lock, in order, one call at a time: on the goroutine that made the change (`Connect`, `Close`) unless a call is running, or on a goroutine of the library for the supervisor's changes. `State` and `Err` are current, possibly later than the change reported. May call `Call`, `Send`, `SetReconnect`, `Connect` (`ErrBusy` while a `Connect` reports Connecting) and `Close`. At most 16 changes wait while it blocks; then `Connect` fails with `ErrBusy`. A panic is recovered and logged; a `runtime.Goexit` ends only its goroutine |
 | `WithHandshakeTimeout(d)` | 30 s | Dial, TLS and WebSocket handshakes |
 | `WithResponseTimeout(d)` | 30 s | Wait for a CALL's response (2.x: MessageTimeout of OCPPCommCtrlr) |
 | `WithWriteTimeout(d)` | 10 s | Writing one message; then the connection is lost |
@@ -143,7 +143,9 @@ any ──Close / Shutdown──▶ Closed
   (2.x Part 4 §5.4).
 - While reconnecting, `Call` fails with `ErrNotConnected`; the state
   handler and `Metrics.OnReconnectAttempt` report each attempt.
-- `State` and `Err` can be read at any time, the state handler included;
+- `State` and `Err` can be read at any time, the state handler included,
+  where they are the current values, possibly later than the change
+  reported;
   `Done` is closed only in `Closed`, the final state.
 
 ## Security profiles

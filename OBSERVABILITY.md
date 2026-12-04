@@ -157,10 +157,15 @@ slice, which is borrowed for the call. A panic is recovered and logged; a
 ## Connection state
 
 `client.WithStateHandler(func(state, err))` reports Connecting, Connected,
-Disconnected (with the cause) and Closed. It is called with the client's
-lock held, on the goroutine that changes the state; a panic is recovered
-and logged, and it must not call `runtime.Goexit`, which would leave the
-lock held. Without a handler, `Client.State` and `Client.Err` give the
+Disconnected (with the cause) and Closed. It is called after the change,
+without the client's lock, in order and one call at a time, with the
+client's `OnConnect` and `OnDisconnect` and its "connected" log line: on
+the goroutine of `Connect` or `Close` unless a call is running, and on a
+goroutine of the library for the supervisor's changes. It may call the
+client, `Close` included. A panic is recovered and logged; a
+`runtime.Goexit` ends only the goroutine it runs on, and the next changes
+are reported from another one. While it blocks, at most 16 changes wait.
+Without a handler, `Client.State` and `Client.Err` give the
 current state and the error of the last change, and `Client.Done` is
 closed once the client is closed. `server.WithSessionHandler` reports
 sessions starting and ending, on the goroutine of the station's HTTP
