@@ -304,11 +304,12 @@ func TestEndReportedWhileSharedSinkBlocked(t *testing.T) {
 	connect(t, sb)
 	sa := station(t, base+"A", client.WithInsecureTransport(), client.WithVersions(ocpp.V16), client.WithResponseTimeout(time.Second))
 	connect(t, sa)
-	for range 4 {
-		if err := sa.Call(context.Background(), "Heartbeat", nil, nil); err != nil {
-			t.Fatalf("A: %v", err)
+	go func() { // A's traffic fills the sink
+		for range 4 {
+			_ = sa.Call(context.Background(), "Heartbeat", nil, nil)
 		}
-	}
+	}()
+	eventually(t, "A's traffic to fill the sink", func() bool { return len(m.sink) == cap(m.sink) })
 	_ = sb.Close()
 	select {
 	case id := <-disconnected:
@@ -339,6 +340,16 @@ func (m *blockedFailures) OnConnectFailed(ocpp.ConnInfo, error) {
 	<-m.release
 }
 
+// blockedBeyond waits until more than n reports block, or isoBound passes,
+// and returns how many block.
+func (m *blockedFailures) blockedBeyond(n int64) int64 {
+	deadline := time.Now().Add(isoBound)
+	for m.blocked.Load() <= n && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return m.blocked.Load()
+}
+
 // Failed TLS handshakes from one source are reported without holding a
 // goroutine each: with a Metrics that blocks, at most the delivery of
 // observations waits.
@@ -348,11 +359,16 @@ func TestFailedHandshakeReportsBounded(t *testing.T) {
 	_, ln, _ := serveTLS(t, newSlowCerts(t, p).config(), m, server.WithMaxStations(8), server.WithHandshakeTimeout(time.Hour))
 	t.Cleanup(func() { close(m.release) })
 	const n = 40
-	for range n {
+	for i := range n {
 		c := ln.dial(t, "10.9.0.1")
 		_ = c.Close() // no ClientHello: the handshake fails at once
+		// The source's share of the handshakes is one: the next is admitted
+		// once this one has ended, so wait (briefly) for its report.
+		deadline := time.Now().Add(250 * time.Millisecond)
+		for m.blocked.Load() <= int64(i) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
 	}
-	time.Sleep(isoBound / 4) // what would block has blocked
 	if got := m.blocked.Load(); got > 8 {
 		t.Fatalf("%d goroutines blocked reporting failed handshakes from one source; WithMaxStations 8", got)
 	}
@@ -376,8 +392,7 @@ func TestRefusalReportsBounded(t *testing.T) {
 		// No station identity: refused with 404.
 		fmt.Fprintf(c, "GET /ocpp/ HTTP/1.1\r\nHost: %s\r\n\r\n", host)
 	}
-	time.Sleep(isoBound / 4)
-	if got := m.blocked.Load(); got > 8 {
+	if got := m.blockedBeyond(8); got > 8 {
 		t.Fatalf("%d request goroutines blocked reporting refusals; WithMaxStations 8", got)
 	}
 }

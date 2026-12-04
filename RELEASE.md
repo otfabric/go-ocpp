@@ -149,10 +149,10 @@ Neither switches over `DecisionOutcome`.
   `TestIncomingOverflowBoundedInBytes`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
-  `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, but
-  `TestObserverBlockedForOneStationOnly`,
-  `TestAuthorizerStallIsPerStationAndFailsClosed` and
-  `TestFailedHandshakeReportsBounded`, which pass there too.
+  `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
+  `TestObserverBlockedForOneStationOnly` and
+  `TestAuthorizerStallIsPerStationAndFailsClosed`, which pass there too:
+  they show that a stall stays with its own station.
 - Tests that read an observation right after the operation that caused it
   now wait for it.
 - TESTING.md lists the C1-C12 rows of otfabric/engineering's callback
