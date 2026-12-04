@@ -29,7 +29,7 @@ jobs:
       # The packages of the Makefile's COVER_PKGS, all of them: the e2e tests
       # drive client and server. 'make coverpkg-check' (job checks) fails
       # when the two lists differ.
-      coverpkg: github.com/otfabric/go-ocpp,github.com/otfabric/go-ocpp/client,github.com/otfabric/go-ocpp/internal/after,github.com/otfabric/go-ocpp/internal/engine,github.com/otfabric/go-ocpp/internal/hooks,github.com/otfabric/go-ocpp/internal/jsontext,github.com/otfabric/go-ocpp/internal/transport,github.com/otfabric/go-ocpp/internal/wire,github.com/otfabric/go-ocpp/ocpp16,github.com/otfabric/go-ocpp/ocpp201,github.com/otfabric/go-ocpp/ocpp21,github.com/otfabric/go-ocpp/ocppcert,github.com/otfabric/go-ocpp/ocppj,github.com/otfabric/go-ocpp/ocpptest,github.com/otfabric/go-ocpp/server
+      coverpkg: github.com/otfabric/go-ocpp,github.com/otfabric/go-ocpp/client,github.com/otfabric/go-ocpp/internal/after,github.com/otfabric/go-ocpp/internal/engine,github.com/otfabric/go-ocpp/internal/hooks,github.com/otfabric/go-ocpp/internal/jsontext,github.com/otfabric/go-ocpp/internal/obsq,github.com/otfabric/go-ocpp/internal/transport,github.com/otfabric/go-ocpp/internal/wire,github.com/otfabric/go-ocpp/ocpp16,github.com/otfabric/go-ocpp/ocpp201,github.com/otfabric/go-ocpp/ocpp21,github.com/otfabric/go-ocpp/ocppcert,github.com/otfabric/go-ocpp/ocppj,github.com/otfabric/go-ocpp/ocpptest,github.com/otfabric/go-ocpp/server
     secrets: inherit
 
   # Formatting with the gofmt of the go.mod version and the latest one, the

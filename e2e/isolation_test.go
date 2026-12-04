@@ -390,7 +390,7 @@ func TestRefusalReportsBounded(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = c.Close() })
 		// No station identity: refused with 404.
-		fmt.Fprintf(c, "GET /ocpp/ HTTP/1.1\r\nHost: %s\r\n\r\n", host)
+		_, _ = fmt.Fprintf(c, "GET /ocpp/ HTTP/1.1\r\nHost: %s\r\n\r\n", host)
 	}
 	if got := m.blockedBeyond(8); got > 8 {
 		t.Fatalf("%d request goroutines blocked reporting refusals; WithMaxStations 8", got)
