@@ -127,7 +127,9 @@ type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 // be safe for concurrent use and must not block. They run on the goroutine
 // where the event happens: the connection's reader or dispatcher, the
 // goroutine of a Call, Send, Connect or Close, the client's supervisor, or
-// the HTTP request of a station's handshake. They must not call Close. A
+// the HTTP request of a station's handshake. The client's OnConnect and
+// OnDisconnect are reported like its state changes, without its lock and in
+// order with them (client.WithStateHandler). They must not call Close. A
 // callback that panics is recovered and logged with its stack, and what the
 // library was doing goes on as if it had returned: a callback cannot change
 // an outcome. One that calls runtime.Goexit on a connection's goroutine

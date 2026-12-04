@@ -175,17 +175,23 @@ func ended(t *testing.T, c *client.Client) {
 }
 
 // change is one call of a client's state handler: the state and error it
-// was given, and what Err returned from inside it.
+// was given, and what State and Err returned from inside it.
 type change struct {
 	state      ocpp.State
 	err, inErr error
+	inState    ocpp.State
 }
 
 // changes returns a state handler that sends each change on the channel,
-// calling c.Err from inside it, which must not take the client's lock.
+// calling c.Err and c.State from inside it, which must not take the
+// client's lock. Err is read before State: when State still says the
+// reported state, Err is that state's error.
 func changes(c **client.Client) (func(ocpp.State, error), <-chan change) {
 	ch := make(chan change, 64)
-	return func(s ocpp.State, err error) { ch <- change{s, err, (*c).Err()} }, ch
+	return func(s ocpp.State, err error) {
+		inErr := (*c).Err()
+		ch <- change{state: s, err: err, inErr: inErr, inState: (*c).State()}
+	}, ch
 }
 
 // next waits for the next state change, and fails the test unless it is to
@@ -197,7 +203,11 @@ func next(t *testing.T, ch <-chan change, want ocpp.State) change {
 		if got.state != want {
 			t.Fatalf("state %s (%v), want %s", got.state, got.err, want)
 		}
-		if got.state != ocpp.Closed && got.inErr != got.err {
+		// The handler is told of a change after it happened: State and Err
+		// are the client's current ones, which may be later than the change
+		// reported (WithStateHandler). While the state is still the one
+		// reported, Err is its error.
+		if got.state != ocpp.Closed && got.inState == got.state && got.inErr != got.err {
 			t.Fatalf("%s: Err in the state handler = %v, want its error %v", got.state, got.inErr, got.err)
 		}
 		return got

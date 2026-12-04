@@ -131,8 +131,12 @@ not decide, and what they leave to the application:
 - **A decision that blocks holds its connection's dispatcher.** The
   library does not time out the message authorizer; its context ends with
   the connection (incoming) or the caller's (outgoing).
-- **A `runtime.Goexit` in the client's state handler** leaves the client's
-  lock held: the state handler must not call it (a panic is recovered).
+- **A client state handler that blocks holds the goroutine that reports.**
+  It holds no lock of the client, but the changes after it wait (at most
+  16; then `Connect` fails with `ErrBusy`, and a lost connection is reported
+  and redialled once they are reported). When it runs on the goroutine of
+  `Connect`, that `Connect` returns once it does; `Close` and `Done` do not
+  wait for it, and nothing counts it beyond that backlog.
 - **A message over `WithMaxMessageSize` is not a typed fact.** The
   WebSocket library closes the connection with 1009 and returns an error
   of no exported type; the connection's end is reported

@@ -65,7 +65,7 @@ only, never for a fixed time.
 | L7 | Response after the request timed out | Client, Session, Endpoint | `TestHostileCallTimeouts`; `internal/engine` `TestTimeoutAndLateResponse` | dropped, counted once by `OnProtocolError`; the next CALL is not affected |
 | L8 | Response after reconnect | Client | `TestReconnect`; `internal/engine` `TestResponseBelongsToItsConnection` | by construction: each connection has an Endpoint of its own with its own pending CALL; the engine test uses the same message ID on two connections. n/a for Server and Session: a session is one connection |
 | L9 | A callback calls a public method | Client, Session, Endpoint | `TestHostileStateHandlerReadsClient`; `internal/engine` `TestCallFromHandler`, `TestAfterResponse` | |
-| L10 | A callback calls Close | Client, Session, Endpoint | `TestClientCloseFromHandler`, `TestSessionCloseFromHandler`, `TestClientShutdownAfterResponse`; `internal/engine` `TestCloseFromHandler`, `TestCloseFromAfterResponse`, `TestDoneDoesNotWaitForAfterResponse` | Close from a handler returns without waiting for that handler; the state handler, the metrics callbacks and the frame observer must not call Close (documented, not tested) |
+| L10 | A callback calls Close | Client, Session, Endpoint | `TestClientCloseFromHandler`, `TestSessionCloseFromHandler`, `TestClientShutdownAfterResponse`; `internal/engine` `TestCloseFromHandler`, `TestCloseFromAfterResponse`, `TestDoneDoesNotWaitForAfterResponse` | Close from a handler returns without waiting for that handler; Close from the client's state handler returns, on the goroutine of `Connect` and on a goroutine of the library (`TestStateHandlerCallsClose`); the metrics callbacks and the frame observer must not call Close (documented, not tested) |
 | L11 | Slow callback | Session, Client, Endpoint | `TestIncomingFlood`, `TestPingWhileIncomingQueueIsFull`; `internal/engine` `TestFloodWhileHandling`, `TestPingWhileReaderWaitsForRoom` | another station is served meanwhile; the slow connection's reader waits, and its pings are not counted in that time |
 | L12 | Queue at capacity | Client, Session, Endpoint | `TestQueueSaturation`; `internal/engine` `TestBusy`, `TestFloodWhileHandling`, `TestOnCallDoneWithoutTheSlot` | outgoing: `ErrBusy`, reported to `OnCallDone`; incoming: the reader waits (backpressure) |
 | L13 | Concurrent sessions | Server | `TestManyStations`, `TestParallelCalls`, `TestReplacementStorm`, `TestRejectNewRace` | n/a for the others: one connection each |
@@ -78,9 +78,27 @@ Endpoint; `server.Server` reports its end through `Serve`'s return and the
 session handler. For the client, `TestClientDoneAndErr` and
 `TestClientDoneWhileReconnecting` check that `Done` stays open across a
 lost connection, a failed `Connect` and a reconnect, and that `Err` is the
-error of the last state change, also when the state handler reads it;
+error of the last state change, also when the state handler reads it
+while the state is still the one reported;
 `TestClientCloseFromHandler` that `Done` is closed only once the handler
 that called `Close` has returned.
+
+### The client's state handler (policy 1.8)
+
+The state handler, `Metrics.OnConnect` and `OnDisconnect` and the
+"connected" log line run after the client's lock is released, in order,
+through a delivery token. `e2e/statehandler_test.go` covers them with the
+rows of otfabric/engineering's callback regression evidence that apply;
+the full C1-C12 matrix of the other callbacks is not yet listed here.
+
+| Row | Test | What it shows |
+|---|---|---|
+| C1 | `TestStateHandlerBlocks` | a handler that blocks on a goroutine of the library holds no lock: `Call` and `SetReconnect` proceed |
+| C2, C3 | `TestStateHandlerCallsTheClient` | `Send`, `Call`, `SetReconnect` and `Connect` from the handler on every state, through a redial and `Close`, return their documented results; none deadlocks |
+| C4 | `TestStateHandlerCallsClose` | `Close` from the handler on the goroutine of `Connect` and on a goroutine of the library returns, and `Closed` is reported after the change the handler was told of |
+| C5 | `TestStateHandlerBacklogIsBounded` | while the handler blocks, at most 16 changes wait; then `Connect` fails at once with `ErrBusy` and dials nothing |
+| C10 | `TestStateHandlerGoexit` | a `runtime.Goexit` in the handler (on `Connect`, and on a goroutine of the library) or in `OnConnect` ends only its goroutine; an abandoned `Connect` is reported as failed, the next changes are reported, and `Close` returns |
+| C11 | `TestStateHandlerBlocks` | `Close` returns while the handler blocks; the one goroutine left is the handler's (no supervisor, reader, writer or dispatcher); once released it is told of `Closed`, and the leak check finds nothing |
 
 ## Ownership
 

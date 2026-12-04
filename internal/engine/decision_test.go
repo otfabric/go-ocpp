@@ -276,8 +276,10 @@ func TestDispatcherGoexitAndPanic(t *testing.T) {
 			if f := readFrame(t, r, ocpp.V21); f.Type != ocppj.CallResult || f.ID != "m2" {
 				t.Fatalf("second CALL answered %+v: the dispatcher did not go on", f)
 			}
-			if e.Err() != nil || e.HandlerRunning() || !e.Idle() {
-				t.Fatalf("after: err %v, handler running %v, idle %v", e.Err(), e.HandlerRunning(), e.Idle())
+			// The answer is written before the dispatcher marks itself idle.
+			eventuallyTrue(t, "the dispatcher idle", e.Idle)
+			if e.Err() != nil || e.HandlerRunning() {
+				t.Fatalf("after: err %v, handler running %v", e.Err(), e.HandlerRunning())
 			}
 			if strings.HasPrefix(tt.name, "authorizer") {
 				got := obs.wait(t, 2)

@@ -441,6 +441,9 @@ func TestMessageAuthorizerRefuseAllSweep(t *testing.T) {
 					c := station(t, base+"SWEEP", copts...)
 					connect(t, c)
 					sess := waitStation(t, srv, "SWEEP")
+					// The server reports the session after it registers it:
+					// wait for that, so that its decisions can be joined to it.
+					eventually(t, "the session reported", func() bool { return len(csmsObs.snapshot().connects) == 1 })
 					ctx := context.Background()
 					sent := 0
 					for _, a := range actionsOf(v) {

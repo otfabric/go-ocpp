@@ -31,7 +31,7 @@ type Client struct {
 	// draining is set by Shutdown: new calls fail with ErrClosed.
 
 	// state and version are written under mu and read without it, so that
-	// the state handler, which runs under mu, may read them.
+	// the state handler may read them while another goroutine holds mu.
 	// ocpp.State
 	// ocpp.Version
 	// stateErr is the error of the last state change; changed is closed
@@ -47,6 +47,24 @@ type Client struct {
 	// SetReconnect(nil); nil until then.
 
 	// closed when the supervisor has exited; nil if none
+
+	// The state changes and connection facts not yet reported to the
+	// application (the state handler, Metrics.OnConnect and OnDisconnect,
+	// the "connected" log line), in the order they happened. They are
+	// recorded under mu and reported after it is released, never with mu
+	// held, by one goroutine at a time: the one that holds the delivery
+	// token (delivering). Whoever records a change and finds no delivery
+	// running takes the token and reports; a change recorded while one
+	// runs, a change the state handler makes included, is only appended,
+	// and the running delivery reports it after what precedes it.
+
+	// quiet is closed when the last recorded event has been reported and
+	// nobody holds the token; nil while nothing is pending.
+
+	// reporting is set while a Connect reports Connecting before it dials:
+	// a Connect that finds it fails at once with ErrBusy instead of
+	// waiting for a dial that may wait for the state handler that called
+	// it.
 
 }
 ```
@@ -77,7 +95,7 @@ func (c *Client) Close() error
 
 Close closes the connection and stops reconnecting. Pending calls fail with ocpp.ErrClosed, and so does every Connect, Call and Send after it.
 
-Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer, pinger and dispatcher have returned, and the supervisor that redials. Called while a handler runs, and so from a handler, it returns without waiting for that handler, for the dispatcher that runs it, and for the supervisor, which ends after them. It does not wait for functions registered with ocpp.AfterResponse, which may call it. Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything the closing call waits for, or would wait for outside a handler, has returned.
+Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer, pinger and dispatcher have returned, and the supervisor that redials. Called while a handler runs, and so from a handler, it returns without waiting for that handler, for the dispatcher that runs it, and for the supervisor, which ends after them. It does not wait for functions registered with ocpp.AfterResponse, which may call it. Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything the closing call waits for, or would wait for outside a handler, has returned. Close reports Closed to the state handler on its own goroutine unless the handler is running, from Close's caller or another goroutine: then Closed is reported after that call, and Close does not wait for it.
 
 #### func (Client) Connect
 
@@ -85,7 +103,7 @@ Close is safe to call more than once and from multiple goroutines. The call that
 func (c *Client) Connect(ctx context.Context) error
 ```
 
-Connect opens the connection and returns once it is open, or with an error wrapping ocpp.ErrConnectFailed. It does not retry: with WithReconnect, redialling starts only after an open connection is lost. Connect on a connected client does nothing. While another Connect, or a redial of WithReconnect, is in progress, Connect waits for it, until ctx ends: it returns nil once the connection is open, or the other Connect's error. Close ends a Connect in progress with ocpp.ErrClosed.
+Connect opens the connection and returns once it is open, or with an error wrapping ocpp.ErrConnectFailed. It does not retry: with WithReconnect, redialling starts only after an open connection is lost. Connect on a connected client does nothing. While another Connect, or a redial of WithReconnect, is in progress, Connect waits for it, until ctx ends: it returns nil once the connection is open, or the other Connect's error. Close ends a Connect in progress with ocpp.ErrClosed. Connect reports Connecting, and then the outcome, to the state handler on its own goroutine, unless the handler is already running (WithStateHandler). While another Connect reports Connecting, or while 16 state changes wait for a state handler that does not return, Connect fails at once with an error wrapping ocpp.ErrConnectFailed and ocpp.ErrBusy.
 
 #### func (Client) Done
 
@@ -93,7 +111,7 @@ Connect opens the connection and returns once it is open, or with an error wrapp
 func (c *Client) Done() <-chan struct{}
 ```
 
-Done returns a channel that is closed when the client has ended: Close or Shutdown has closed it, and the connection's reader, writer, pinger and dispatcher have returned, and the supervisor that redials. It is closed when the call of Close that closes returns, or, when that call ran while a handler was running (from a handler, for one), once that handler and the goroutines behind it have returned. Functions registered with ocpp.AfterResponse are not waited for. A lost connection does not close it: the client can connect again, by itself with WithReconnect; State and Err say how it stands.
+Done returns a channel that is closed when the client has ended: Close or Shutdown has closed it, and the connection's reader, writer, pinger and dispatcher have returned, and the supervisor that redials. It is closed when the call of Close that closes returns, or, when that call ran while a handler was running (from a handler, for one), once that handler and the goroutines behind it have returned. Functions registered with ocpp.AfterResponse are not waited for, and neither is a state handler or connection metric running on another goroutine (WithStateHandler). A lost connection does not close it: the client can connect again, by itself with WithReconnect; State and Err say how it stands.
 
 #### func (Client) Err
 
@@ -101,7 +119,7 @@ Done returns a channel that is closed when the client has ended: Close or Shutdo
 func (c *Client) Err() error
 ```
 
-Err returns the error of the client's last state change, as WithStateHandler is given it, except in state Closed: from the moment Close sets that state, Err returns ocpp.ErrClosed, and so it does once Done is closed. It is nil before the first Connect and while the client connects or is connected. While the client is Disconnected, it says why: an error wrapping ocpp.ErrConnectionLost after a lost connection (with an \*ocpp.CloseError when the CSMS sent a close frame), or the error of the Connect that failed, wrapping ocpp.ErrConnectFailed. Err does not take the client's lock, so the state handler may call it.
+Err returns the error of the client's last state change, as WithStateHandler is given it, except in state Closed: from the moment Close sets that state, Err returns ocpp.ErrClosed, and so it does once Done is closed. It is nil before the first Connect and while the client connects or is connected. While the client is Disconnected, it says why: an error wrapping ocpp.ErrConnectionLost after a lost connection (with an \*ocpp.CloseError when the CSMS sent a close frame), or the error of the Connect that failed, wrapping ocpp.ErrConnectFailed. Err does not take the client's lock, so the state handler may call it; there it is the current error, which may be that of a later change than the one being reported.
 
 #### func (Client) ID
 
@@ -364,7 +382,11 @@ WithResponseTimeout sets how long a CALL waits for its response.
 func WithStateHandler(f func(state ocpp.State, err error)) Option
 ```
 
-WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is called synchronously and in order, with the client's lock held, on the goroutine that changes the state: the one that calls Connect or Close, or the client's supervisor. It may read State, Version, ID and Err, but must not block and must not call Close, Connect or Call. One that panics is recovered and logged with its stack, and the state change goes on. It must not call runtime.Goexit: the client's lock would stay held.
+WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is told of a change after the change is made and the client's lock is released, in the order of the changes, one call at a time. The goroutine that made the change calls it (the one that calls Connect or Close) unless a call is already running, whose goroutine then calls it next; the changes of the client's supervisor (a lost connection, a redial) are reported from a goroutine of the library. Connect reports Connecting before it dials. Metrics.OnConnect and OnDisconnect, and the "connected" log line, are reported the same way, in order with the state changes.
+
+State and Err are the client's current values, which may be later than the change being reported: the arguments are that change. The handler may call the client: Call and Send (ocpp.ErrNotConnected unless connected), SetReconnect, Connect and Close. A Connect from it while a Connect reports Connecting fails at once with an error wrapping ocpp.ErrBusy, since that Connect dials only once the handler returns. Close does not wait for a call running on another goroutine, and neither does Done.
+
+While the handler does not return, the changes not yet reported wait. At most 16 wait: beyond that, Connect fails at once with an error wrapping ocpp.ErrBusy, and the supervisor reports a lost connection, and redials, only once they are reported. One that panics is recovered and logged with its stack. One that calls runtime.Goexit ends only the goroutine it runs on: the next changes are reported from a goroutine of the library, and a Connect whose goroutine it ended while reporting Connecting is reported as failed, with an error wrapping ocpp.ErrConnectFailed and ocpp.ErrHandlerPanic.
 
 #### func WithTLS
 

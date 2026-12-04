@@ -154,13 +154,33 @@ func (r Reconnect) check() error {
 }
 
 // WithStateHandler sets a function called on every state change, with the
-// error that caused it, if any. It is called synchronously and in order,
-// with the client's lock held, on the goroutine that changes the state: the
-// one that calls Connect or Close, or the client's supervisor. It may read
-// State, Version, ID and Err, but must not block and must not call Close,
-// Connect or Call. One that panics is recovered and logged with its stack,
-// and the state change goes on. It must not call runtime.Goexit: the
-// client's lock would stay held.
+// error that caused it, if any. It is told of a change after the change is
+// made and the client's lock is released, in the order of the changes, one
+// call at a time. The goroutine that made the change calls it (the one that
+// calls Connect or Close) unless a call is already running, whose goroutine
+// then calls it next; the changes of the client's supervisor (a lost
+// connection, a redial) are reported from a goroutine of the library.
+// Connect reports Connecting before it dials. Metrics.OnConnect and
+// OnDisconnect, and the "connected" log line, are reported the same way, in
+// order with the state changes.
+//
+// State and Err are the client's current values, which may be later than
+// the change being reported: the arguments are that change. The handler may
+// call the client: Call and Send (ocpp.ErrNotConnected unless connected),
+// SetReconnect, Connect and Close. A Connect from it while a Connect
+// reports Connecting fails at once with an error wrapping ocpp.ErrBusy,
+// since that Connect dials only once the handler returns. Close does not
+// wait for a call running on another goroutine, and neither does Done.
+//
+// While the handler does not return, the changes not yet reported wait. At
+// most 16 wait: beyond that, Connect fails at once with an error wrapping
+// ocpp.ErrBusy, and the supervisor reports a lost connection, and redials,
+// only once they are reported. One that panics is recovered and logged
+// with its stack. One that calls runtime.Goexit ends only the goroutine it
+// runs on: the next changes are reported from a goroutine of the library,
+// and a Connect whose goroutine it ended while reporting Connecting is
+// reported as failed, with an error wrapping ocpp.ErrConnectFailed and
+// ocpp.ErrHandlerPanic.
 func WithStateHandler(f func(state ocpp.State, err error)) Option {
 	return func(o *options) { o.stateHandler = f }
 }

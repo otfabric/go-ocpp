@@ -591,6 +591,17 @@ if ok {
   and the client's state handler are wrapped in `internal/hooks` when set:
   a panic is recovered and logged, and nothing is wrapped when they are
   unset, so the unset path costs nothing.
+- **Client state changes after the lock.** The client records each state
+  change, `OnConnect`, `OnDisconnect` and its "connected" log line under its
+  lock, as plain values in a queue, and reports them after the lock is
+  released, in order, through a delivery token: whoever records a change
+  and finds no delivery running reports the queue on its own goroutine
+  (`Connect`, `Close`), or on a goroutine of the library (the supervisor);
+  a change made from the state handler is only appended. The queue is
+  bounded: at 16 waiting changes `Connect` fails with `ErrBusy`, and the
+  supervisor waits (or `Close` ends the wait) before it reports the next
+  loss. A `runtime.Goexit` in a callback passes the token to a new
+  goroutine.
 
 [OBSERVABILITY.md](OBSERVABILITY.md) has the details.
 
