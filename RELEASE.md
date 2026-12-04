@@ -5,6 +5,179 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.8.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.7.1
+
+## Summary
+
+A minor release for otfabric/engineering CONC-R01 and CONC-R02
+(application code execution). No goroutine of a connection, of the
+client's supervisor, of the server's accept loop, of the refusal of a
+connection or of `Shutdown` waits for application code any more:
+observations (metrics callbacks, frame and decision observers, log
+records) are delivered from a bounded queue, dropped and counted when it
+is full; the message authorizer's decisions about incoming messages have a
+deadline and a budget; `AfterResponse` functions have a budget; a session
+is removed when its connection closes, and one whose application code
+still runs is counted against `WithMaxStations`; `Close` and `Shutdown`
+wait for no application code. A response that arrives behind a full
+incoming queue is read, not reported as a timeout. New API: `Stats` and
+`WithMaxAfterResponse` on the client and the server,
+`ocpp.DecisionTimedOut`. No dependency changes; the policy pin is
+unchanged.
+
+## Changes
+
+### Security
+
+- [GHSA-wfm2-h5ch-8ph7](https://github.com/otfabric/go-ocpp/security/advisories/GHSA-wfm2-h5ch-8ph7)
+  (CWE-770, affected v0.1.0 to v0.7.1) is fixed: resource use in the
+  server's reporting of refused connections and failed handshakes, in its
+  delivery of observations and in the functions registered with
+  `ocpp.AfterResponse` is bounded and counted. It completes the fix of
+  GHSA-vhgf-h95f-9v25. Upgrade to v0.8.0.
+
+### Breaking
+
+`ocpp.DecisionOutcome` gains a value, and the client and server gain
+`Stats` and `WithMaxAfterResponse`; no exported identifier is removed or
+changed. The contracts below change; [docs/upgrading.md](docs/upgrading.md)
+says what to check.
+
+- Metrics callbacks (but the client's `OnConnect` and `OnDisconnect`),
+  frame observers, decision observers and the logger's handler are called
+  on a goroutine of the client or server from a bounded queue (1024
+  entries, 4 MiB), in order, one at a time, no longer on the goroutine
+  where the event happened. A callback no longer sees its event before the
+  operation that caused it returns (a `Call`, a `Close`); what does not fit
+  the queue is dropped and counted (`Stats().ObservationsDropped`), and the
+  next delivery logs the count at Warn. The frame observer gets a copy of
+  the frame. A `runtime.Goexit` in an observation ends only the delivering
+  goroutine; it no longer closes the connection.
+- The message authorizer's decision about an incoming message runs on a
+  goroutine of its own with the response timeout as its context's
+  deadline, and is waited for at most that long: past it the message is
+  refused (`ocpp.DecisionTimedOut`, an error wrapping `ocpp.ErrTimeout`).
+  An abandoned decision holds a unit of a budget until it returns (the
+  server: `WithMaxStations`, an eighth per station; the client: 16); with
+  none free a message is refused at once (`DecisionTimedOut`, an error
+  wrapping `ocpp.ErrBusy`). The end of the connection refuses a pending
+  decision at once (`DecisionEnded`) instead of when the authorizer
+  returns. A `switch` over `DecisionOutcome` needs the new value.
+- `ocpp.AfterResponse` returns false, and the function does not run, past
+  `WithMaxAfterResponse` (the server: 1024, an eighth per station; the
+  client: 64).
+- The server removes a session, and reports its end to `Metrics`, when its
+  connection closes, no longer when its handlers and its onConnect have
+  returned; onDisconnect runs after onConnect has returned and the
+  connection has closed. A session whose handler, onConnect or
+  onDisconnect still runs after it ended, or that was replaced, counts
+  against `WithMaxStations` until they return (`Stats().Lingering`).
+- `Server.Shutdown` waits for the connections to close, not for handlers,
+  onConnect or onDisconnect; the drain of `Server.Shutdown` and
+  `Session.Shutdown` ends at the response timeout at the latest.
+- `Client.Close` reports `Closed` to the state handler from a goroutine of
+  the library and does not wait for it; it does not wait for a handler
+  that runs, nor for a redial that is dialing. `Done` is closed by the last
+  of the client's goroutines to return.
+- While a CALL of this end awaits its response, the reader no longer waits
+  for room in the incoming queue: it queues up to 256 messages (or 16
+  times the message size limit) more, and a peer that sends more meanwhile
+  has its connection closed with 1008.
+
+Consumer assessment (the organisation's dependants, read at their default
+branches): ocppctl (`github.com/otfabric/go-ocpp` v0.7.1) sets a frame
+observer and a logger for its traces, client metrics for `OnConnect` only
+(unchanged: reported in order with the state changes), a state handler that
+does not depend on `Closed`, `server.WithSessionHandler`,
+`WithIncomingRateLimit` and `AfterResponse` functions that only enqueue
+work. It needs no code change; its trace lines may now be written after the
+result of the command they belong to. ocpp-interop's go-ocpp adapter
+(`own/go-ocpp`, v0.6.0) builds its events from a frame observer and
+`OnProtocolError`, and records what it sent in a call interceptor (not
+affected). Its frame events are now emitted from the delivery goroutine,
+possibly after the result document of the call they belong to; within the
+queue the frame observer and `OnProtocolError` keep their order. Its
+scenario results should be re-run against v0.8.0 before its pin moves.
+Neither switches over `DecisionOutcome`.
+
+### Fixed
+
+- A response that arrives behind a full incoming queue is read and
+  delivered: it is no longer reported as `ErrTimeout`.
+- The `http.Server` of `ListenAndServe` and `Serve` logs through the
+  bounded queue: a log handler that blocks no longer stops accepting
+  connections.
+- An ended session is removed when its connection closes: a station whose
+  previous connection has a handler or onConnect that does not return can
+  connect again under `RejectNew`.
+- `Shutdown` called from onDisconnect returns; `Shutdown` at its bound
+  leaves no goroutine of the library waiting for an abandoned handler.
+- `Client.Close` returns while a metrics callback of the redial, a state
+  handler reporting `Closed`, or a dial through a transport that ignores
+  its context blocks.
+
+### Tests
+
+- `e2e/isolation_test.go`: `TestSharedSinkFilledByOneStationStallsAnother`,
+  `TestSharedSlogHandlerBlockedByOneStation`,
+  `TestEndReportedWhileSharedSinkBlocked`,
+  `TestFrameObserverDoesNotHoldSessionClose`,
+  `TestProtocolErrorMetricDoesNotDelayResponses`,
+  `TestReaderLogDoesNotDelayResponses`, `TestRefusalReportsBounded`,
+  `TestAcceptErrorLogDoesNotStopAccepting`,
+  `TestOneStationsLogDoesNotStopAccepting`,
+  `TestObserverBlockedForOneStationOnly`.
+- `e2e/teardown_test.go`: `TestBlockedHandlerDoesNotKeepSessionRegistered`,
+  `TestBlockedOnConnectDoesNotKeepSessionRegistered`,
+  `TestShutdownLeavesOnlyTheAbandonedHandler`,
+  `TestShutdownFromOnDisconnectReturns`,
+  `TestReconnectMetricDoesNotHoldClientClose`,
+  `TestStateHandlerDoesNotHoldClientClose`,
+  `TestClientCloseDoesNotWaitForDial`, `TestServerAfterResponseBounded`,
+  `TestClientAfterResponseBounded`, `TestIncomingAuthorizerHasDeadline`,
+  `TestAuthorizerStallIsPerStationAndFailsClosed`.
+- `e2e/stats_test.go`: `TestAuthorizerDeadlineRefuses`,
+  `TestClientAuthorizerDeadlineRefuses`, `TestMaxAfterResponse`,
+  `TestLingeringSessionCounts`, `TestReplacedSessionLingers`,
+  `TestObservationsDroppedAndAnnounced`, `TestObservationPanicLogged`,
+  `TestClientDoneAfterAbandonedHandler`.
+- `internal/engine`: `TestResponseReadBehindFullIncomingQueue`,
+  `TestIncomingOverflowWhileAwaitingClosesConnection`,
+  `TestIncomingOverflowBoundedInBytes`. `internal/obsq`: the queue and
+  its wrappers (100 % of statements).
+- The regression tests of `isolation_test.go`, `teardown_test.go` and
+  `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, but
+  `TestObserverBlockedForOneStationOnly`,
+  `TestAuthorizerStallIsPerStationAndFailsClosed` and
+  `TestFailedHandshakeReportsBounded`, which pass there too.
+- Tests that read an observation right after the operation that caused it
+  now wait for it.
+- TESTING.md lists the C1-C12 rows of otfabric/engineering's callback
+  regression evidence for every callback.
+
+### Documentation
+
+- API.md (concurrency, decision points), API_CLIENT.md, API_SERVER.md,
+  OBSERVABILITY.md (delivery), ARCHITECTURE.md, SECURITY.md, ERRORS.md
+  (`ErrTimeout`: the CALL may have been executed; retries of idempotent
+  requests only), LIMITATIONS.md, docs/upgrading.md.
+- `server.Authenticator`: a panic or `runtime.Goexit` is recovered by the
+  server and refuses (HTTP 500); the doc said it was not recovered.
+- `ocpp.MessageAuthorizer`: a SEND received before the connection ended is
+  still delivered after it and still decided first.
+
+## Verification
+
+- `make check`; `go test -race -count=3 ./...`.
+- gorelease against v0.7.1: compatible additions only; v0.8.0 is a valid
+  version.
+- govulncheck: no vulnerabilities.
+
+---
+
 ## v0.7.1
 
 **Date:** 2026-12-04

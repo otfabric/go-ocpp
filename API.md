@@ -177,7 +177,7 @@ type Metrics interface { /* OnConnect, OnConnectFailed, OnDisconnect, OnReconnec
                             OnCallDone, OnCallHandled, OnProtocolError: see OBSERVABILITY.md */ }
 type NopMetrics struct{} // embed it
 
-type DecisionOutcome uint8 // DecisionAllowed, DecisionRefused, DecisionFailed, DecisionEnded
+type DecisionOutcome uint8 // DecisionAllowed, DecisionRefused, DecisionFailed, DecisionEnded, DecisionTimedOut
 func (o DecisionOutcome) String() string
 type Decision struct {
     Info     CallInfo // the connection and the message; for a connection decision, StationID and RemoteAddr only
@@ -216,7 +216,7 @@ type MessageAuthorizerFunc func(ctx context.Context, r MessageRequest) error
 func (f MessageAuthorizerFunc) AuthorizeMessage(ctx context.Context, r MessageRequest) error
 
 var ErrNotAuthorized error // a refused outgoing message; wrapped in OnCallHandled's error for a refused incoming one
-var ErrDecisionEnded error // a decision that allowed after the event that ends it
+var ErrDecisionEnded error // a decision ended by the end of its connection, or that allowed after it
 ```
 
 `server.WithMessageAuthorizer` and `client.WithMessageAuthorizer` set the
@@ -233,7 +233,9 @@ defines it:
 | Incoming SEND (2.1) | dropped: a SEND has no answer; the handler does not run |
 | Outgoing CALL or SEND | not sent; `Call` or `Send` returns an error wrapping `ErrNotAuthorized` and the authorizer's |
 | Any, when the authorizer panics or calls `runtime.Goexit` | refused: an incoming CALL with `InternalError` (the connection goes on), an outgoing one with `ErrNotAuthorized` and `ErrHandlerPanic` |
-| Incoming, allowed after the connection ended | refused with `ErrDecisionEnded`; the handler does not run |
+| Incoming, pending when the connection ends, or allowed after | refused at once with `ErrDecisionEnded` (`DecisionEnded`); the handler does not run |
+| Incoming, not decided within the response timeout | refused as by an error (`DecisionTimedOut`, an error wrapping `ErrTimeout`); the abandoned callback keeps a unit of the bounded decisions until it returns |
+| Incoming, no unit of the bounded decisions free (server: `WithMaxStations`, an eighth per station; client: 16) | refused at once without asking (`DecisionTimedOut`, an error wrapping `ErrBusy`) |
 
 Where it runs and what waits, its context, what it grants and how a
 request in flight behaves when it calls `Close` or `Shutdown` are in the
@@ -424,30 +426,45 @@ fields into `ocpp201.CertificateHashDataType` and its siblings.
 - Handlers of one connection run one at a time, in arrival order, on a
   goroutine of their own. Handlers of different connections run
   concurrently.
-- Callbacks (metrics, frame observers, decision observers, state
-  handlers, session handlers) run synchronously. They must not block, and
-  must not call `Close`.
+- No goroutine of a connection (reader, writer, pinger), of the client's
+  supervisor, of the server's accept loop or of the admission of a
+  connection waits for application code. Observations (metrics callbacks,
+  frame observers, decision observers, log records) are delivered by one
+  goroutine of the client or server from a bounded queue, in order; what
+  does not fit is dropped and counted (`Stats().ObservationsDropped`), and
+  the next delivery logs how many. A callback that blocks holds up only
+  that delivery. The client's `OnConnect` and `OnDisconnect` are reported
+  in order with its state changes, like the state handler.
+- Application code that may run long is bounded by the library, counted
+  and given its own goroutine: a message authorizer deciding an incoming
+  message is waited for at most the response timeout (then refused,
+  `DecisionTimedOut`), functions registered with `AfterResponse` are
+  limited (`WithMaxAfterResponse`), and a session whose handler,
+  onConnect or onDisconnect still runs after it ended counts against
+  `WithMaxStations` (`Stats().Lingering`). `Close` and `Shutdown` do not
+  wait for application code; see [API_CLIENT.md](API_CLIENT.md#methods)
+  and [API_SERVER.md](API_SERVER.md#sessions).
 - What happens when application code does not return normally (a panic,
   or `runtime.Goexit`, which `recover` does not see), by where it runs:
   - On a connection's dispatcher, recovered and logged with its stack, and
-    the connection goes on: message authorizers, handlers and handler
-    interceptors (the CALL is answered with `InternalError`,
-    `OnCallHandled` gets `ErrHandlerPanic`; after a `Goexit` a new
-    dispatcher goroutine takes the next message), and functions registered
-    with `AfterResponse` (the next one runs, after a `Goexit` on a new
-    goroutine).
-  - Observations (metrics callbacks, frame observers, decision observers,
-    the client's state handler): a panic is recovered and logged, and what
-    the library was doing goes on unchanged. A `Goexit` in one on a
-    connection's reader, writer or pinger closes that connection as lost
-    (`ErrHandlerPanic`); the state handler must not call it, since the
-    client's lock is held.
+    the connection goes on: handlers and handler interceptors (the CALL is
+    answered with `InternalError`, `OnCallHandled` gets
+    `ErrHandlerPanic`; after a `Goexit` a new dispatcher goroutine takes
+    the next message). A message authorizer deciding an incoming message
+    runs on a goroutine of its own and refuses the same way; functions
+    registered with `AfterResponse` too (the next one runs, after a
+    `Goexit` on a new goroutine).
+  - Observations: a panic is recovered and logged, and what the library
+    was doing goes on unchanged; a `Goexit` ends only the delivering
+    goroutine, and another delivers the rest. The client's state handler
+    is recovered the same way; after a `Goexit` the next changes are
+    reported from another goroutine.
   - On the goroutine of a station's HTTP request: the `Authenticator` is
-    recovered by the server and the station refused (HTTP 500 for a panic;
-    after a `Goexit` the HTTP server closes the connection), and so is the
-    onConnect of `WithSessionHandler` (the session goes on, and is removed
-    when it ends). The server's onDisconnect is not recovered by the server;
-    the HTTP server does that, and the session is already removed.
+    recovered by the server and the station refused (HTTP 500), and so is
+    the onConnect of `WithSessionHandler` (the session goes on, and is
+    removed when its connection closes). The server's onDisconnect is not
+    recovered by the server; the HTTP server does that, and the session is
+    already removed.
   - On the caller's own goroutine, where it reaches the caller: a call
     interceptor, and a message authorizer deciding an outgoing message is
     recovered and refuses.

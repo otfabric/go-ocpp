@@ -45,15 +45,15 @@ application can bound it itself.
   should map names outside the version's action set (`ocpp16.Actions`,
   `ocpp201.Actions`, `ocpp21.Actions`) to a fixed value such as `unknown`, and label failed connections
   without the identity ([OBSERVABILITY.md](OBSERVABILITY.md#metrics)).
-- **`WithMaxStations` counts registered sessions only.** Two kinds of
-  connection that are still closing are not counted: a session replaced by
-  a new connection of its identity (`ReplaceExisting`), until its close
-  handshake ends, and a connection refused after the WebSocket upgrade
-  because it offered no supported subprotocol. A peer that does not answer
-  the close frame holds each for at most the closing-handshake bound (10 s),
-  so the number of open connections can exceed `WithMaxStations` by what
-  arrives in that time. The refused-subprotocol connections are also not
-  waited for by `Shutdown`. Rate-limit connection attempts in front of the
+- **`WithMaxStations` does not count refused upgrades.** It counts the
+  registered sessions and the ended or replaced ones whose connection is
+  still closing or whose application code still runs (`Stats().Lingering`).
+  A connection refused after the WebSocket upgrade because it offered no
+  supported subprotocol is not counted: a peer that does not answer the
+  close frame holds it for at most the closing-handshake bound (10 s), so
+  the number of open connections can exceed `WithMaxStations` by what
+  arrives in that time. These connections are also not waited for by
+  `Shutdown`. Rate-limit connection attempts in front of the
   server (a reverse proxy, or a listener wrapper) when that matters.
 - **No length bound on an OCPP 1.6 identity.** For 2.x the server refuses an
   identity that is not an identifierString of at most 48 characters (Part 4
@@ -78,18 +78,29 @@ application can bound it itself.
   `OnProtocolError` per station (the errors wrap `ErrUnexpectedResponse`,
   or `ErrProtocol` with a `*CallError` for a CALLRESULTERROR) and closes
   the session, or limits the rate in its log handler.
-- **Functions registered with `ocpp.AfterResponse` are not bounded or
+- **Functions registered with `ocpp.AfterResponse` are counted, not
   waited for.** Each handled CALL whose handler registers any gets one
-  goroutine, which runs them and ends when they return. `Close`, `Shutdown`
-  and a session's `Done` do not wait for it (such a function may call them),
-  so these functions can still run after the session has ended, when
-  everything they send fails at once. How long they run, and how many run
-  at a time, is the application's: a function that waits should watch the
-  session (`Done`) or a context of its own.
+  goroutine, which runs them and ends when they return. How many run at a
+  time is bounded (`WithMaxAfterResponse`: the server's 1024, an eighth
+  per station; the client's 64): over it `AfterResponse` returns false and
+  the function does not run. `Close`, `Shutdown` and a session's `Done` do
+  not wait for them (such a function may call them), so they can still run
+  after the session has ended, when everything they send fails at once.
+  How long they run is the application's: a function that waits should
+  watch the session (`Done`) or a context of its own.
+- **A timeout does not say the CALL was not executed.** `ErrTimeout` means
+  no response arrived in time (a response that arrived is never reported
+  as a timeout); the peer may have executed the CALL and its response been
+  lost or late. The library does not retry. Retry only what is idempotent
+  (a status query, a `TriggerMessage`) or what carries an identity the peer
+  deduplicates (a transaction ID, a request ID); for the rest, reconcile
+  (read the peer's state) before acting again.
 - **Pings say nothing while a connection's incoming queue is full.** A pong
   is read only while the connection is read, and reading waits while 16
   incoming CALLs and SENDs are queued behind a slow handler or
-  `WithIncomingRateLimit`. Pings sent in that time are not counted as
+  `WithIncomingRateLimit`, unless a CALL of this end awaits its response
+  (then reading goes on, and a peer that sends more than 256 messages, or
+  16 times the message size limit, meanwhile is closed with 1008). Pings sent in that time are not counted as
   lost, so a connection that goes half open then is noticed only when
   reading goes on, or by `WithWriteTimeout` when something is written. The
   peer's own pings are not answered in that time either, and a peer that
@@ -144,15 +155,32 @@ not decide, and what they leave to the application:
   place stay taken until it returns. A `Server` mounted in an
   `http.Server` of the application leaves the TLS handshake to that
   server.
-- **A decision that blocks holds its connection's dispatcher.** The
-  library does not time out the message authorizer; its context ends with
-  the connection (incoming) or the caller's (outgoing).
+- **A decision that blocks holds its connection's dispatcher for the
+  response timeout.** An incoming message's decision is waited for at most
+  the response timeout, then refused (`DecisionTimedOut`); Go cannot stop
+  the callback, which keeps a unit of the bounded decisions until it
+  returns (the server's `WithMaxStations`, an eighth per station; the
+  client's 16). While a station's share is taken, its messages are refused
+  at once. An outgoing message's decision runs on the caller's goroutine,
+  with the caller's context, and is not bounded by the library.
+- **A SEND delivered after the connection ended is still decided.** The
+  SENDs received before the end are delivered after it (`Drain`), and the
+  message authorizer is asked about each first, with a context the end
+  does not cancel; an authorizer that wants to refuse them after the end
+  checks the peer (`Done`, `Err`).
 - **A client state handler that blocks holds the goroutine that reports.**
   It holds no lock of the client, but the changes after it wait (at most
   16; then `Connect` fails with `ErrBusy`, and a lost connection is reported
   and redialled once they are reported). When it runs on the goroutine of
-  `Connect`, that `Connect` returns once it does; `Close` and `Done` do not
-  wait for it, and nothing counts it beyond that backlog.
+  `Connect`, that `Connect` returns once it does; `Close` reports `Closed`
+  from a goroutine of the library, and neither `Close` nor `Done` waits for
+  it; nothing counts it beyond that backlog.
+- **Observations are dropped when their delivery falls behind.** Metrics,
+  frame and decision observers and log records are delivered from one
+  bounded queue per client or server (1024 entries, 4 MiB); a callback or
+  log handler slower than what is observed loses what does not fit. The
+  loss is counted (`Stats().ObservationsDropped`) and logged at Warn
+  before the next delivery, but the facts themselves are gone.
 - **A message over `WithMaxMessageSize` is not a typed fact.** The
   WebSocket library closes the connection with 1009 and returns an error
   of no exported type; the connection's end is reported

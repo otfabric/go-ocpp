@@ -15,10 +15,11 @@ import (
 // is reported to Metrics.OnCallHandled with an error that wraps it.
 var ErrNotAuthorized = errors.New("ocpp: not authorized")
 
-// ErrDecisionEnded is the error of a decision that allowed after the event
-// that ends a pending decision: the connection of an incoming CALL or SEND
-// ended while its MessageAuthorizer ran, or, on the server, the station's
-// HTTP request ended or Shutdown began while the Authenticator ran. The
+// ErrDecisionEnded is the error of a decision ended by the event that ends
+// a pending decision: the connection of an incoming CALL or SEND ended
+// while its MessageAuthorizer ran (refused at once, and so is an allow
+// returned later), or, on the server, the station's HTTP request ended or
+// Shutdown began while the Authenticator ran and it then allowed. The
 // operation is refused. Decision.Err wraps it; see MessageAuthorizer.
 var ErrDecisionEnded = errors.New("ocpp: decision returned after the connection ended")
 
@@ -73,25 +74,35 @@ type MessageRequest struct {
 // sent, and its Call returns an error wrapping ErrNotAuthorized and
 // ErrHandlerPanic (after a Goexit the caller's goroutine has ended).
 //
-// Where it runs, and what waits: an incoming message is decided on the
-// connection's dispatcher goroutine, in arrival order with the CALLs and
-// SENDs of that connection, as its handler would run: while it runs, the
-// later messages of that connection wait in its incoming queue (16
-// messages), then reading waits, and nothing of any other connection does.
-// An outgoing message is decided on the goroutine that calls Call or Send,
-// before it waits for the outgoing slot.
+// Where it runs, and what waits: an incoming message is decided on a
+// goroutine of its own, in arrival order with the CALLs and SENDs of that
+// connection, and the connection's dispatcher waits for the decision, as
+// for its handler: meanwhile the later messages of that connection wait in
+// its incoming queue (16 messages), then reading waits, and nothing of any
+// other connection does. The dispatcher waits at most the response timeout
+// (WithResponseTimeout): a decision not taken by then refuses
+// (DecisionTimedOut, an error wrapping ErrTimeout), since its answer would
+// come after the peer's own timeout. The abandoned callback goes on until
+// it returns, holding a unit of a bounded number of decisions (the server:
+// WithMaxStations, an eighth per station; the client: 16): with none free,
+// the next incoming message is refused at once without asking
+// (DecisionTimedOut, an error wrapping ErrBusy). The client's and
+// server's Stats count both. An outgoing message is decided on the
+// goroutine that calls Call or Send, before it waits for the outgoing slot.
 //
 // Its context: for an incoming message, the connection's, cancelled when
 // the connection ends (Close, Shutdown's close, a lost connection, a
-// replacement), with no deadline of the library's; for an outgoing message,
-// the caller's. The end of the connection ends a pending decision: one
-// that allows after the connection of its incoming message ended refuses,
-// with ErrDecisionEnded, and the handler does not run. Shutdown and Drain
-// do not end it: an incoming CALL whose decision has started counts as
-// started, and Shutdown waits for it as for a handler. A decision that
-// blocks grants nothing while it blocks, and holds the dispatcher of its
-// connection until it returns or its context ends; the library cannot end
-// the callback earlier.
+// replacement), with the response timeout as its deadline; for an outgoing
+// message, the caller's. The end of the connection ends a pending
+// decision: it refuses at once, with ErrDecisionEnded, and so does an
+// allow returned after it; the handler does not run. Shutdown and Drain do
+// not end it: an incoming CALL whose decision has started counts as
+// started, and Shutdown waits for it as for a handler, within the response
+// timeout. A SEND received before the connection ended is still delivered
+// after it (Drain), and still decided first: the authorizer is asked about
+// it with a context the end does not cancel, which still has the response
+// timeout as its deadline. A decision that blocks grants nothing while it
+// blocks.
 //
 // What it grants: one message, handled once or sent once. Functions the
 // handler registers with AfterResponse, and what the application does
@@ -101,7 +112,7 @@ type MessageRequest struct {
 //
 // Called from the authorizer, Close of the connection makes the decision
 // late, and so refused; Shutdown waits for it (and so until its own
-// context ends), as from a handler.
+// context ends or the response timeout passes), as from a handler.
 type MessageAuthorizer interface {
 	AuthorizeMessage(ctx context.Context, r MessageRequest) error
 }
@@ -128,10 +139,15 @@ const (
 	// DecisionEnded: it allowed after the event that ends a pending
 	// decision (ErrDecisionEnded); refused.
 	DecisionEnded
+	// DecisionTimedOut: a MessageAuthorizer deciding an incoming CALL or
+	// SEND did not return within the response timeout, or no capacity was
+	// free to ask it (ErrBusy); refused without waiting for it. Err wraps
+	// ErrTimeout and context.DeadlineExceeded, or ErrBusy.
+	DecisionTimedOut
 )
 
-// String returns the outcome's name: "allowed", "refused", "failed" or
-// "ended".
+// String returns the outcome's name: "allowed", "refused", "failed",
+// "ended" or "timed out".
 func (o DecisionOutcome) String() string {
 	switch o {
 	case DecisionAllowed:
@@ -142,6 +158,8 @@ func (o DecisionOutcome) String() string {
 		return "failed"
 	case DecisionEnded:
 		return "ended"
+	case DecisionTimedOut:
+		return "timed out"
 	default:
 		return "DecisionOutcome(" + itoa(uint8(o)) + ")"
 	}
@@ -179,12 +197,11 @@ type Decision struct {
 
 // DecisionObserver receives every decision of the decision points of a
 // client or server (WithDecisionObserver), allowed ones included. It is
-// called synchronously, after the decision and before the library acts on
-// it, on the goroutine that decided: the connection's dispatcher, the
-// goroutine of a Call or Send, or the HTTP request of a station's
-// handshake; what waits meanwhile is what waits for the decision point. It
-// must return at once: an application that forwards decisions elsewhere
-// queues them itself, and counts what it drops.
+// called after the decision, on the goroutine of the client or server that
+// delivers the observations from a bounded queue, like Metrics: never on
+// the goroutine that decided, which does not wait for it. What does not
+// fit the queue is dropped and counted (the client's and server's Stats),
+// and the next delivery logs how many.
 //
 // It cannot change an outcome: the decision is taken before it is called,
 // and one that panics is recovered and logged. The Decision is the

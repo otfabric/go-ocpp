@@ -23,11 +23,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
 	"github.com/otfabric/go-ocpp/internal/engine"
 	"github.com/otfabric/go-ocpp/internal/hooks"
+	"github.com/otfabric/go-ocpp/internal/obsq"
 	"github.com/otfabric/go-ocpp/internal/transport"
 	"github.com/otfabric/go-ocpp/ocppj"
 )
@@ -83,7 +85,24 @@ type Server struct {
 	decidingBy map[string]int
 	closing    bool
 	listeners  []*http.Server
-	active     sync.WaitGroup
+	// active counts the ServeHTTP goroutines in the library's part of their
+	// work (admission, and the wait for a session's connection to close),
+	// which Shutdown waits for; not while they run onConnect or
+	// onDisconnect, which Shutdown does not wait for.
+	active int
+	// lingering counts the sessions that have ended (or were replaced)
+	// whose application code still runs: a handler on their dispatcher, or
+	// onConnect or onDisconnect on their ServeHTTP. They count against
+	// WithMaxStations until it returns.
+	lingering int
+
+	// obs delivers the observations (Metrics, the frame and decision
+	// observers, the log records) off the goroutines that make them.
+	obs *obsq.Queue
+	// after and decisions bound the AfterResponse functions and the
+	// decisions of the message authorizer on incoming messages.
+	after, decisions *engine.Limit
+	decisionTimeouts atomic.Uint64
 }
 
 // New returns a Server.
@@ -138,21 +157,42 @@ func New(opts ...Option) (*Server, error) {
 	if math.IsNaN(o.incomingRate) || math.IsInf(o.incomingRate, 0) {
 		return nil, fmt.Errorf("%w: the incoming rate limit must be a finite number", ocpp.ErrInvalidOption)
 	}
-	log := o.logger
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+	if o.maxAfterResponse <= 0 {
+		o.maxAfterResponse = DefaultMaxAfterResponse
+	}
+	// Every observation (the Metrics, the frame and decision observers,
+	// the log records) is delivered by one goroutine of the library from a
+	// bounded queue: no goroutine of a connection, of the admission or of
+	// the accept loop waits for application code to observe, and one that
+	// blocks holds up only that delivery; what does not fit is dropped and
+	// counted (Stats.ObservationsDropped), and the next delivery says so.
+	q := obsq.New()
+	var appLog *slog.Logger // the application's own, for the delivering goroutine
+	log := slog.New(slog.DiscardHandler)
+	if o.logger != nil {
+		appLog = o.logger.With("component", "ocpp.server")
+		log = obsq.Logger(q, o.logger)
 	}
 	log = log.With("component", "ocpp.server")
+	q.OnDrop = func(n uint64) {
+		if appLog != nil {
+			appLog.Warn("observations dropped: an observation callback or the log handler is slower than what is observed", "count", n)
+		}
+	}
+	q.OnPanic = func(what string, v any, stack []byte) {
+		if appLog != nil {
+			appLog.Error("observation callback panicked; recovered", "callback", what, "panic", obsq.PanicText(v), "stack", string(stack))
+		}
+	}
 	o.logger = log // the engine's entries carry the component too
-	// Observations that panic are recovered where they are called: they
-	// cannot change what the server does next (internal/hooks).
-	o.metrics = hooks.Metrics(o.metrics, log)
-	o.frameObserver = hooks.FrameObserver(o.frameObserver, log)
-	o.decisionObserver = hooks.DecisionObserver(o.decisionObserver, log)
+	o.metrics = obsq.Metrics(q, o.metrics)
+	o.frameObserver = obsq.FrameObserver(q, o.frameObserver)
+	o.decisionObserver = obsq.DecisionObserver(q, o.decisionObserver)
 	if d, ok := o.handlers[ocpp.V21]; ok {
 		hooks.CheckSendDispatcher(d, log)
 	}
-	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}}, nil
+	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{},
+		obs: q, after: engine.NewLimit(o.maxAfterResponse, shareOf(o.maxAfterResponse)), decisions: engine.NewLimit(o.maxStations, shareOf(o.maxStations))}, nil
 }
 
 // Versions returns the versions the server accepts, newest first.
@@ -274,16 +314,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.refuse(w, log, info, http.StatusConflict, "station already connected", ErrAlreadyConnected)
 		return
-	case !existing && len(s.sessions)+s.admitting >= s.o.maxStations:
+	case len(s.sessions)+s.admitting+s.lingering >= s.o.maxStations+replaces(existing):
+		// A replacement takes the place of the session it replaces, which
+		// lingers until its connection has closed; the sessions it left
+		// lingering before count.
 		s.mu.Unlock()
 		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations", ErrStationLimit)
 		return
 	}
 	s.admitting++
 	s.inFlight[id]++
-	s.active.Add(1)
+	s.active++
 	s.mu.Unlock()
-	defer s.active.Done()
+	inActive := true
+	defer func() {
+		if inActive {
+			s.leave()
+		}
+	}()
 
 	// A CSMS SHALL support RFC 7692 compression (2.0.1 Part 4 §3.3, 2.1
 	// §3.4); it is used when the station offers it.
@@ -299,7 +347,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := &Session{srv: s, id: id, version: v, remote: r.RemoteAddr, sessionID: engine.NewUUID(), connectedAt: time.Now(), tls: r.TLS,
-		compression: conn.Compression()}
+		compression: conn.Compression(), holds: 2}
 	info.SessionID = sess.sessionID
 	info.Compression = sess.compression
 	sess.ep = engine.New(conn, engine.Config{
@@ -321,6 +369,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		FrameObserver:      s.o.frameObserver,
 		Authorizer:         s.o.authorizer,
 		DecisionObserver:   s.o.decisionObserver,
+		DecisionBudget:     s.decisions.For(id),
+		DecisionTimeouts:   &s.decisionTimeouts,
+		AfterBudget:        s.after.For(id),
+		// Library code only, on the goroutine of the connection that
+		// returned last: the session is removed, and its end observed, when
+		// its connection has closed, whatever application code still runs
+		// (a handler on its dispatcher, onConnect on this goroutine).
+		OnIOEnd: func() { s.closed(sess, info, log) },
+		OnDone:  func() { s.release(sess) },
 	})
 
 	s.mu.Lock()
@@ -328,18 +385,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.closing {
 		s.mu.Unlock()
 		sess.ep.CloseWith(ocpp.ErrClosed, transport.StatusGoingAway, "shutting down")
-		<-sess.ep.Done()
+		<-sess.ep.IODone()
+		s.release(sess)
 		return
 	}
 	old := s.sessions[id]
 	s.sessions[id] = sess
+	sess.registered = true
+	if old != nil {
+		s.lingerLocked(old)
+	}
 	s.mu.Unlock()
 	sess.ep.Start()
-	// From here the session is registered. Its removal and the report of
-	// its end are deferred, so that application code on this goroutine that
-	// does not return normally (an onConnect that calls runtime.Goexit)
-	// cannot leave it registered after it has ended.
-	defer s.ended(sess, info, log)
+	// From here the session is registered. The report of its end to
+	// onDisconnect is deferred, so that application code on this goroutine
+	// that does not return normally (an onConnect that calls
+	// runtime.Goexit) cannot keep it from being reported. Its removal does
+	// not wait for this goroutine (closed).
+	defer func() {
+		if !inActive {
+			s.enter()
+			inActive = true
+		}
+		<-sess.ep.IODone() // bounded: Close and the closing handshake
+		s.leave()
+		inActive = false
+		if s.o.onDisconnect != nil {
+			s.o.onDisconnect(sess, sess.reported())
+		}
+		s.release(sess)
+	}()
 	if old != nil {
 		log.Info("session replaced", "old_session_id", old.sessionID)
 		old.ep.CloseWith(ErrReplaced, transport.StatusPolicy, "replaced by a new connection")
@@ -348,31 +423,74 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.o.metrics.OnConnect(info)
 	log.Info("station connected", "ocpp_version", v.String(), "session_id", sess.sessionID)
 	if s.o.onConnect != nil {
+		// Shutdown does not wait for onConnect: it may call Shutdown.
+		s.leave()
+		inActive = false
 		s.connected(log, sess)
 	}
 }
 
-// ended waits for the end of the registered session sess, removes it, and
-// reports its end.
-func (s *Server) ended(sess *Session, info ocpp.ConnInfo, log *slog.Logger) {
-	<-sess.ep.Done()
+// replaces is the place a connection that replaces a session of its
+// identity takes over from it.
+func replaces(existing bool) int {
+	if existing {
+		return 1
+	}
+	return 0
+}
 
+// enter and leave count a ServeHTTP goroutine in, and out of, the part of
+// its work that Shutdown waits for.
+func (s *Server) enter() {
+	s.mu.Lock()
+	s.active++
+	s.mu.Unlock()
+}
+
+func (s *Server) leave() {
+	s.mu.Lock()
+	s.active--
+	s.mu.Unlock()
+}
+
+// closed removes the session sess once its connection has closed and
+// observes its end. It runs on the connection's last I/O goroutine, and
+// calls no application code: the observations are queued.
+func (s *Server) closed(sess *Session, info ocpp.ConnInfo, log *slog.Logger) {
 	s.mu.Lock()
 	if s.sessions[sess.id] == sess {
 		delete(s.sessions, sess.id)
 	}
+	s.lingerLocked(sess)
+	registered := sess.registered
 	s.mu.Unlock()
-	cause := sess.ep.Err()
-	// A local Close or Shutdown is reported as nil; a replacement is not
-	// the application's doing, so it is reported as ErrReplaced.
-	var reported error
-	if !errors.Is(cause, ocpp.ErrClosed) || errors.Is(cause, ErrReplaced) {
-		reported = cause
+	if !registered {
+		return // closed by Shutdown before it was registered: not connected
 	}
-	s.o.metrics.OnDisconnect(info, reported)
+	cause := sess.ep.Err()
+	s.o.metrics.OnDisconnect(info, sess.reported())
 	log.Info("station disconnected", "session_id", sess.sessionID, "cause", cause)
-	if s.o.onDisconnect != nil {
-		s.o.onDisconnect(sess, reported)
+}
+
+// lingerLocked counts sess, which is no longer registered, against
+// WithMaxStations for as long as its application code runs (release).
+// s.mu is held.
+func (s *Server) lingerLocked(sess *Session) {
+	if sess.holds > 0 && !sess.lingering {
+		sess.lingering = true
+		s.lingering++
+	}
+}
+
+// release ends one of the two holds of sess: its dispatcher has returned
+// (with the handler it ran), or its ServeHTTP has (with onConnect and
+// onDisconnect).
+func (s *Server) release(sess *Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess.holds--; sess.holds == 0 && sess.lingering {
+		sess.lingering = false
+		s.lingering--
 	}
 }
 
@@ -621,8 +739,15 @@ func (s *Server) Serve(ln net.Listener) error {
 // and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that
 // have not started are no longer dispatched, and what is in flight (a CALL
 // awaiting its answer, a handler that has started, a frame queued or being
-// written) is finished, or ctx ends. It then closes every session with
-// status 1001 (going away) and waits until they have ended or ctx ends.
+// written) is finished, or ctx ends, or the response timeout passes, after
+// which an answer would come too late. It then closes every session with
+// status 1001 (going away) and waits until their connections have closed
+// (within the bound of the closing handshake) or ctx ends.
+//
+// It does not wait for application code: a handler that is still running,
+// onConnect and onDisconnect (which may call Shutdown), Metrics and the
+// other observations. What still runs is counted (Stats.Lingering) and no
+// goroutine of the library waits for it.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
@@ -635,25 +760,33 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, hs := range listeners {
 		_ = hs.Close()
 	}
-	_ = drain(ctx, sessions) // bounded by ctx; the sessions are closed either way
+	_ = drain(ctx, s.o.responseTimeout, sessions) // bounded; the sessions are closed either way
 	for _, sess := range sessions {
 		sess.ep.CloseWith(ocpp.ErrClosed, transport.StatusGoingAway, "shutting down")
 	}
-	done := make(chan struct{})
-	go func() { s.active.Wait(); close(done) }()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	t := time.NewTicker(2 * time.Millisecond)
+	defer t.Stop()
+	for {
+		s.mu.Lock()
+		n := s.active
+		s.mu.Unlock()
+		if n == 0 {
+			return nil
+		}
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
 // Close is Shutdown without waiting: it stops accepting connections and
-// starts closing every session with status 1001, and returns. The sessions
-// end, and their goroutines return, when their closing handshakes have
-// ended (within 10 s each); each session's Done says when, and Shutdown
-// waits for all of them.
+// starts closing every session with status 1001, and returns. The
+// connections close when their closing handshakes have ended (within 10 s
+// each), and a session's goroutines return then, its dispatcher with the
+// handler it runs; each session's Done says when. Shutdown waits for the
+// connections, not for the handlers.
 //
 // Close is safe to call more than once and from multiple goroutines: every
 // call returns nil.
@@ -676,6 +809,23 @@ type Session struct {
 	tls         *tls.ConnectionState
 	compression bool
 	ep          *engine.Endpoint
+
+	// registered, holds and lingering are guarded by srv.mu
+	// (Server.closed, Server.release).
+	registered bool
+	holds      int
+	lingering  bool
+}
+
+// reported is the error the end of the session is reported with: nil after
+// a local Close or Shutdown; a replacement is not the application's doing,
+// so it is reported as ErrReplaced; otherwise the cause.
+func (s *Session) reported() error {
+	cause := s.ep.Err()
+	if !errors.Is(cause, ocpp.ErrClosed) || errors.Is(cause, ErrReplaced) {
+		return cause
+	}
+	return nil
 }
 
 // TLS returns the TLS state of the station's connection (its client
@@ -734,20 +884,25 @@ func (s *Session) Close() error { return s.ep.Close() }
 // Shutdown drains the session (new CALLs and SENDs fail with
 // ocpp.ErrClosed, CALLs from the station that have not started are no longer
 // dispatched), waits until what is in flight is done (a CALL awaiting its
-// answer, a handler that has started, a frame queued or being written) or ctx
-// ends, and then closes it like Close. It returns ctx.Err()
-// when ctx ended first; the session is closed either way. Called from a
-// handler of this session, it waits for that handler and so until ctx ends:
-// close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
+// answer, a handler that has started, a frame queued or being written), ctx
+// ends or the response timeout passes, and then closes it like Close. It
+// returns ctx.Err() when ctx ended first, and context.DeadlineExceeded when
+// the response timeout passed; the session is closed either way. Called from
+// a handler of this session, it waits for that handler and so until ctx
+// ends or the response timeout passes: close from a handler with Close, or
+// with Shutdown in ocpp.AfterResponse.
 func (s *Session) Shutdown(ctx context.Context) error {
-	err := drain(ctx, []*Session{s})
+	err := drain(ctx, s.srv.o.responseTimeout, []*Session{s})
 	_ = s.Close()
 	return err
 }
 
 // drain starts draining every session and waits until each is idle or has
-// ended, or ctx ends.
-func drain(ctx context.Context, sessions []*Session) error {
+// ended, ctx ends, or bound passes (the response timeout: an answer to a
+// CALL from a station would come too late after it).
+func drain(ctx context.Context, bound time.Duration, sessions []*Session) error {
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
 	for _, s := range sessions {
 		s.ep.Drain()
 	}

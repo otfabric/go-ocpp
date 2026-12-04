@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT
+
+package obsq
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/otfabric/go-ocpp"
+)
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Post never waits: with the delivering goroutine blocked, what does not
+// fit is dropped and counted, and the next delivery announces the gap
+// before it delivers.
+func TestPostDropsAndAnnounces(t *testing.T) {
+	q := New()
+	var mu sync.Mutex
+	var seen []string
+	note := func(s string) { mu.Lock(); seen = append(seen, s); mu.Unlock() }
+	q.OnDrop = func(n uint64) { note("dropped") }
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	if !q.Post("block", 0, func() { close(entered); <-release }) {
+		t.Fatal("first Post refused")
+	}
+	<-entered
+	for i := range MaxItems {
+		if !q.Post("fill", 0, func() {}) {
+			t.Fatalf("Post %d refused below MaxItems", i)
+		}
+	}
+	start := time.Now()
+	if q.Post("over", 0, func() { note("over") }) {
+		t.Fatal("Post beyond MaxItems accepted")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Post waited %v", d)
+	}
+	if q.Dropped() != 1 {
+		t.Fatalf("Dropped %d, want 1", q.Dropped())
+	}
+	if q.Idle() {
+		t.Fatal("Idle while delivering")
+	}
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+	if got := q.Delivered(); got != MaxItems+1 {
+		t.Fatalf("Delivered %d, want %d", got, MaxItems+1)
+	}
+	// A gap is announced before the next observation.
+	q.Post("after", 0, func() { note("after") })
+	eventually(t, "the next delivery", func() bool { mu.Lock(); defer mu.Unlock(); return len(seen) == 2 })
+	if strings.Join(seen, ",") != "dropped,after" {
+		t.Fatalf("seen %v", seen)
+	}
+}
+
+// The queue is bounded in bytes as well.
+func TestPostBoundedInBytes(t *testing.T) {
+	q := New()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	if !q.Post("big", MaxBytes-2*itemSize, func() {}) {
+		t.Fatal("Post within MaxBytes refused")
+	}
+	if q.Post("over", itemSize, func() {}) {
+		t.Fatal("Post beyond MaxBytes accepted")
+	}
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+}
+
+// A gap without OnDrop is forgotten once the queue is empty.
+func TestDropWithoutOnDrop(t *testing.T) {
+	q := New()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	for range MaxItems + 1 {
+		q.Post("fill", 0, func() {})
+	}
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+	if q.Dropped() != 1 {
+		t.Fatalf("Dropped %d", q.Dropped())
+	}
+}
+
+// A callback that panics is recovered and reported; one whose report
+// panics too does not end the delivery; the next observation is delivered.
+func TestPanicRecovered(t *testing.T) {
+	q := New()
+	var what atomic.Value
+	q.OnPanic = func(w string, v any, stack []byte) {
+		what.Store(w + ":" + PanicText(v))
+		if len(stack) == 0 {
+			t.Error("no stack")
+		}
+		panic("the report panics too")
+	}
+	var after atomic.Bool
+	q.Post("cb", 0, func() { panic("boom") })
+	q.Post("next", 0, func() { after.Store(true) })
+	eventually(t, "the next delivery", after.Load)
+	if what.Load() != "cb:boom" {
+		t.Fatalf("reported %v", what.Load())
+	}
+	// Without OnPanic the panic is only recovered.
+	q.OnPanic = nil
+	after.Store(false)
+	q.Post("cb", 0, func() { panic("boom") })
+	q.Post("next", 0, func() { after.Store(true) })
+	eventually(t, "the next delivery", after.Load)
+}
+
+// A callback that calls runtime.Goexit ends only its goroutine: another
+// goes on with the rest, in order.
+func TestGoexitContinues(t *testing.T) {
+	q := New()
+	var after atomic.Bool
+	q.Post("cb", 0, func() { runtime.Goexit() })
+	q.Post("next", 0, func() { after.Store(true) })
+	eventually(t, "the next delivery", after.Load)
+	eventually(t, "the queue to drain", q.Idle)
+}
+
+type countMetrics struct {
+	n atomic.Int64
+}
+
+func (m *countMetrics) OnConnect(ocpp.ConnInfo)                                   { m.n.Add(1) }
+func (m *countMetrics) OnConnectFailed(ocpp.ConnInfo, error)                      { m.n.Add(1) }
+func (m *countMetrics) OnDisconnect(ocpp.ConnInfo, error)                         { m.n.Add(1) }
+func (m *countMetrics) OnReconnectAttempt(ocpp.ConnInfo, int)                     { m.n.Add(1) }
+func (m *countMetrics) OnCallDone(ocpp.ConnInfo, string, time.Duration, error)    { m.n.Add(1) }
+func (m *countMetrics) OnCallHandled(ocpp.ConnInfo, string, time.Duration, error) { m.n.Add(1) }
+func (m *countMetrics) OnProtocolError(ocpp.ConnInfo, error)                      { m.n.Add(1) }
+
+func TestMetrics(t *testing.T) {
+	q := New()
+	for _, m := range []ocpp.Metrics{nil, ocpp.NopMetrics{}, &ocpp.NopMetrics{}} {
+		if _, ok := Metrics(q, m).(ocpp.NopMetrics); !ok {
+			t.Fatalf("Metrics(%T) is not NopMetrics", m)
+		}
+	}
+	c := &countMetrics{}
+	m := Metrics(q, c)
+	if Metrics(q, m) != m {
+		t.Fatal("wrapped twice")
+	}
+	var info ocpp.ConnInfo
+	m.OnConnect(info)
+	m.OnConnectFailed(info, nil)
+	m.OnDisconnect(info, nil)
+	m.OnReconnectAttempt(info, 1)
+	m.OnCallDone(info, "a", 0, nil)
+	m.OnCallHandled(info, "a", 0, nil)
+	m.OnProtocolError(info, nil)
+	eventually(t, "every callback", func() bool { return c.n.Load() == 7 })
+}
+
+// The frame observer gets a copy: the caller may reuse its buffer.
+func TestFrameObserverCopies(t *testing.T) {
+	q := New()
+	if FrameObserver(q, nil) != nil {
+		t.Fatal("nil observer wrapped")
+	}
+	got := make(chan []byte, 1)
+	release := make(chan struct{})
+	f := FrameObserver(q, func(_ ocpp.ConnInfo, _ ocpp.Direction, b []byte) { <-release; got <- b })
+	buf := []byte("frame")
+	f(ocpp.ConnInfo{}, ocpp.Incoming, buf)
+	copy(buf, "xxxxx")
+	close(release)
+	if b := <-got; string(b) != "frame" {
+		t.Fatalf("observed %q", b)
+	}
+}
+
+func TestDecisionObserver(t *testing.T) {
+	q := New()
+	if DecisionObserver(q, nil) != nil {
+		t.Fatal("nil observer wrapped")
+	}
+	got := make(chan ocpp.DecisionOutcome, 1)
+	DecisionObserver(q, func(d ocpp.Decision) { got <- d.Outcome })(ocpp.Decision{Outcome: ocpp.DecisionRefused})
+	if o := <-got; o != ocpp.DecisionRefused {
+		t.Fatalf("outcome %v", o)
+	}
+}
+
+// levelHandler records what it handles, enabled from min up, and how often
+// it was derived.
+type levelHandler struct {
+	mu      *sync.Mutex
+	buf     *bytes.Buffer
+	min     slog.Level
+	derived *atomic.Int64
+	inner   slog.Handler
+}
+
+func newLevelHandler(min slog.Level) *levelHandler {
+	b := &bytes.Buffer{}
+	return &levelHandler{mu: &sync.Mutex{}, buf: b, min: min, derived: &atomic.Int64{},
+		inner: slog.NewTextHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug - 8,
+			ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+				if a.Key == slog.TimeKey {
+					return slog.Attr{}
+				}
+				return a
+			}})}
+}
+
+func (h *levelHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= h.min }
+func (h *levelHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.inner.Handle(ctx, r)
+}
+func (h *levelHandler) WithAttrs(as []slog.Attr) slog.Handler {
+	h.derived.Add(1)
+	c := *h
+	c.inner = h.inner.WithAttrs(as)
+	return &c
+}
+func (h *levelHandler) WithGroup(n string) slog.Handler {
+	h.derived.Add(1)
+	c := *h
+	c.inner = h.inner.WithGroup(n)
+	return &c
+}
+func (h *levelHandler) String() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.buf.String()
+}
+
+func TestLogger(t *testing.T) {
+	q := New()
+	if Logger(q, nil) != nil {
+		t.Fatal("nil logger wrapped")
+	}
+	h := newLevelHandler(slog.LevelInfo)
+	l := Logger(q, slog.New(h))
+	if Logger(q, l) != l {
+		t.Fatal("wrapped twice")
+	}
+	if l.Handler().WithAttrs(nil) != l.Handler() || l.Handler().WithGroup("") != l.Handler() {
+		t.Fatal("an empty WithAttrs or WithGroup derived a handler")
+	}
+	d := l.With("component", "x").WithGroup("g")
+	d.Info("one", "k", 1)
+	d.Info("two", "k", 2)
+	d.Debug("hidden")
+	d.Log(context.Background(), slog.LevelInfo+1, "odd level")
+	eventually(t, "the records", q.Idle)
+	want := "level=INFO msg=one component=x g.k=1\nlevel=INFO msg=two component=x g.k=2\nlevel=INFO+1 msg=\"odd level\" component=x\n"
+	if got := h.String(); got != want {
+		t.Fatalf("logged\n%s\nwant\n%s", got, want)
+	}
+	if n := h.derived.Load(); n != 2 {
+		t.Fatalf("derived %d times, want 2 (once per op, cached)", n)
+	}
+	// Enabled is answered from the last answer of the handler for the level.
+	if !l.Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("Info disabled")
+	}
+	if l.Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("Debug enabled after the handler refused it")
+	}
+	if !l.Enabled(context.Background(), slog.LevelWarn) {
+		t.Fatal("Warn disabled before the handler was asked")
+	}
+	if !l.Enabled(context.Background(), slog.LevelError) {
+		t.Fatal("Error disabled before the handler was asked")
+	}
+	if !l.Enabled(context.Background(), slog.LevelError+4) {
+		t.Fatal("a level other than slog's four disabled")
+	}
+	// An answer older than enabledFor is not used.
+	h.root(t, l).levels[0].Store(time.Now().Add(-2*enabledFor).UnixNano() << 1)
+	if !l.Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("a stale answer used")
+	}
+}
+
+// root returns the root of the queued handler of l.
+func (*levelHandler) root(t *testing.T, l *slog.Logger) *root {
+	t.Helper()
+	qh, ok := l.Handler().(*handler)
+	if !ok {
+		t.Fatalf("handler %T", l.Handler())
+	}
+	return qh.root
+}

@@ -1,4 +1,5 @@
 const DefaultHandshakeTimeout = 30 * time.Second
+const DefaultMaxAfterResponse = 64
 const DefaultMaxMessageSize = 64 << 10
 const DefaultMaxQueuedCalls = 64
 const DefaultResponseTimeout = 30 * time.Second
@@ -13,6 +14,7 @@ func (c *Client) Send(ctx context.Context, action string, req any) error
 func (c *Client) SetReconnect(r *Reconnect) error
 func (c *Client) Shutdown(ctx context.Context) error
 func (c *Client) State() ocpp.State
+func (c *Client) Stats() Stats
 func (c *Client) Version() ocpp.Version
 func (e *HandshakeError) Error() string
 func DefaultReconnect() Reconnect
@@ -30,6 +32,7 @@ func WithHeader(name, value string) Option
 func WithIncomingRateLimit(perSecond float64, burst int) Option
 func WithInsecureTransport() Option
 func WithLogger(l *slog.Logger) Option
+func WithMaxAfterResponse(n int) Option
 func WithMaxBadMessages(n int) Option
 func WithMaxMessageSize(n int) Option
 func WithMaxQueuedCalls(n int) Option
@@ -46,3 +49,4 @@ type Client struct { }
 type HandshakeError struct { StatusCode int }
 type Option func(*options)
 type Reconnect struct { WaitMinimum time.Duration RandomRange time.Duration RepeatTimes int }
+type Stats struct { ObservationsDropped uint64 AfterResponseRunning int AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 }

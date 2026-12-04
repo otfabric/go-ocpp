@@ -125,10 +125,10 @@ func TestAuthenticatorBudget(t *testing.T) {
 	if asked.Load() != n {
 		t.Fatal("the Authenticator was asked with its budget taken")
 	}
-	failed := obs.snapshot().failed
-	if len(failed) == 0 || !errors.Is(failed[len(failed)-1], server.ErrStationLimit) {
-		t.Fatalf("OnConnectFailed %v, want ErrStationLimit", failed)
-	}
+	eventually(t, "OnConnectFailed with ErrStationLimit", func() bool {
+		failed := obs.snapshot().failed
+		return len(failed) > 0 && errors.Is(failed[len(failed)-1], server.ErrStationLimit)
+	})
 
 	// The admitted session is served meanwhile.
 	ctx, cancel := context.WithTimeout(context.Background(), admissionBound)

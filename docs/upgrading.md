@@ -3,6 +3,60 @@
 Behaviour changes that a minor release makes, and what an application does
 about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v0.8.0: application code off the library's goroutines
+
+What changed: no goroutine of a connection, of the client's supervisor,
+of the server's accept loop or of `Shutdown` waits for application code.
+
+- Observations (Metrics callbacks but the client's `OnConnect` and
+  `OnDisconnect`, the frame observer, the decision observer, the log
+  handler) are delivered from a bounded queue by a goroutine of the client
+  or server. They run after the operation that caused them may have
+  returned, and are dropped and counted when the queue is full.
+- The message authorizer's decision about an incoming message is waited
+  for at most the response timeout, and its context has that deadline;
+  past it the message is refused with `ocpp.DecisionTimedOut`. A budget
+  of decisions in progress applies (the server: `WithMaxStations`, an
+  eighth per station; the client: 16).
+- `ocpp.AfterResponse` returns false past `WithMaxAfterResponse`.
+- The server removes a session when its connection closes, also while its
+  handler or onConnect still runs, and counts such a session against
+  `WithMaxStations` (`Stats().Lingering`). onDisconnect runs after
+  onConnect has returned and the connection has closed. `Shutdown` waits
+  for the connections, not for application code.
+- `Client.Close` reports `Closed` from a goroutine of the library and
+  returns without waiting for it, for a running handler, or for a dial in
+  progress.
+- While a CALL awaits its response, the reader reads past a full incoming
+  queue (up to 256 messages more); a peer that sends more is closed with
+  1008.
+
+What to do:
+
+- Code that reads what a metrics callback, frame observer or decision
+  observer recorded right after `Call`, `Close` or `Connect` returns: wait
+  for the observation (a channel, a condition), or read it from the
+  return value or a call interceptor, which still runs on the caller's
+  goroutine.
+- An observer that relied on blocking to slow the library down (a
+  back-pressure trick) no longer does: watch `Stats().ObservationsDropped`
+  and size the consumer instead.
+- A frame observer that copied the frame may stop copying: it gets its
+  own copy.
+- A `switch` over `ocpp.DecisionOutcome`: add `DecisionTimedOut`. A
+  message authorizer that may take longer than the response timeout (a
+  remote policy service): answer from a cache, or raise the response
+  timeout; a late answer refuses.
+- A handler that registers `AfterResponse` work: check its result; on
+  false, do the work otherwise or not at all.
+- Code that waited for `Closed` in the state handler before `Close`
+  returned: wait for it in the handler (a channel), or use `Done`.
+- Code that waited in `Server.Shutdown` for handlers to finish: a handler
+  that must finish watches its context, which ends when the connection
+  closes; `Stats().Lingering` says how many still run.
+- A retry after `ErrTimeout`: the CALL may have been executed; retry only
+  idempotent requests (ERRORS.md, Retries).
+
 ## v0.7.0: the client's state handler runs without the client's lock
 
 What changed: `client.WithStateHandler`, and the client's

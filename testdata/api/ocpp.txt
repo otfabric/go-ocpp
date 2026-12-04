@@ -7,6 +7,7 @@ const DecisionAllowed DecisionOutcome = iota + 1
 const DecisionEnded
 const DecisionFailed
 const DecisionRefused
+const DecisionTimedOut
 const Disconnected State = iota
 const FormatViolation ErrorCode = "FormatViolation"
 const FormationViolation ErrorCode = "FormationViolation"

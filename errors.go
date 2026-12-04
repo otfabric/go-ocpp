@@ -31,7 +31,14 @@ var (
 	// ErrTimeout is returned when no response to a CALL arrived within the
 	// response timeout. That error also matches context.DeadlineExceeded.
 	// A Call that ends with its own context's deadline returns that
-	// context's error, which does not match ErrTimeout.
+	// context's error, which does not match ErrTimeout. A response that has
+	// arrived is never reported as a timeout: the connection is read while
+	// a CALL awaits its response. A timeout does not say that the peer did
+	// not act: the CALL may have been executed, and its response lost or
+	// late. Retry only what is idempotent (a status query, a
+	// TriggerMessage), or what carries its own identity that the peer
+	// deduplicates (a transaction ID, a request ID); see LIMITATIONS.md.
+	// The message authorizer's own timeout (DecisionTimedOut) wraps it too.
 	ErrTimeout = errors.New("ocpp: timeout")
 
 	// ErrBusy is returned when the queue of calls waiting to be sent is

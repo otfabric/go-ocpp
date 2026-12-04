@@ -76,7 +76,9 @@ go-ocpp/
 ├── server/            CSMS role
 ├── internal/
 │   ├── engine/        the RPC endpoint shared by client and server
-│   ├── hooks/         recovery of the observation callbacks (metrics, observers, state handler)
+│   ├── hooks/         recovery of the callbacks reported in order (state handler, client OnConnect/OnDisconnect)
+│   ├── obsq/          bounded asynchronous delivery of the observations (metrics, observers, log records)
+│   ├── after/         the AfterResponse list of a handler, with its budget
 │   ├── transport/     the WebSocket adapter (ADR 0002)
 │   ├── gen/           the schema-to-Go generator (go generate in each version package)
 │   ├── wire/          the runtime of the generated code
@@ -214,8 +216,12 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
   the frame, then routes it. Responses go to the pending call. Incoming CALLs
   and SENDs go to the dispatcher. Malformed frames get a CALLERROR or are
   dropped, as the version requires. When the dispatcher's queue is full (16
-  messages) the reader waits for room and reads nothing meanwhile: no
-  response to this end's own CALLs, and no pong.
+  messages) the reader waits for room and reads nothing meanwhile (no
+  pong), unless a CALL of this end awaits its response: then it goes on
+  reading, so that the response is never reported as a timeout, and queues
+  what it reads beyond the 16, up to 256 messages or 16 times the frame
+  size limit; a peer that sends more meanwhile has its connection closed
+  with 1008 (`internal/engine/loops.go` `enqueue`).
 - **Pinger.** With `WithPingInterval`, one goroutine sends a WebSocket ping
   every interval and gives the connection up when the pong does not arrive
   within it. A pong is read by the reader only, so a ping whose interval the
@@ -259,19 +265,28 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
   registered functions the next one runs. The endpoint goes on in each
   case: after a `Goexit` on the dispatcher a new dispatcher goroutine takes
   the next message, and after one in a registered function a new goroutine
-  runs the rest. The frame observer and the metrics callbacks are wrapped
-  by `internal/hooks`, which recovers a panic; a `Goexit` in one ends the
-  reader, writer or pinger it ran on, and the engine then closes the
-  connection as lost (1011, `ErrHandlerPanic`) rather than leave it half
-  served.
+  runs the rest. The client and server give the engine the frame
+  observer, the metrics callbacks, the decision observer and the logger
+  wrapped by `internal/obsq`, which posts each observation to a bounded
+  queue and returns: no application code runs on the reader, writer or
+  pinger. (Given an observer that is not wrapped, as the engine's own tests
+  do, a `Goexit` in one ends the goroutine it ran on, and the engine then
+  closes the connection as lost, 1011, `ErrHandlerPanic`, rather than leave
+  it half served.) Each `AfterResponse` function holds a unit of a budget
+  owned by the client or server (`engine.Limit`) until it returns; with
+  none free it is not registered.
 - **The message authorizer.** Asked for each incoming CALL and SEND on the
   dispatcher before the handler interceptor, and for each outgoing one in
   `Call` and `Send` before the call interceptor and the outgoing slot
   (`internal/engine/authorize.go`). It gets a copy of the payload. A
   refused incoming CALL gets a CALLERROR (`SecurityError` unless it
   returned a `*CallError`); a refused SEND is dropped; a refused outgoing
-  message is not sent. An allow after the connection ended refuses
-  (`ErrDecisionEnded`).
+  message is not sent. An incoming message is decided on a goroutine of
+  its own, holding a unit of a budget owned by the client or server, and
+  the dispatcher waits for it at most the response timeout: past it, or
+  with no unit free, the message is refused (`DecisionTimedOut`). The end
+  of the connection refuses a pending decision at once, and an allow after
+  it (`ErrDecisionEnded`).
 - **Results before CALLs.** The writer sends queued results (CALLRESULT,
   CALLERROR) before an outgoing CALL taken at the same time, so that a
   CALL a handler starts after its response is queued (`AfterResponse`) is
@@ -292,10 +307,13 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
   made it reachable, so that a handler calling back during the first frame
   finds it. `Close` is safe to call more than once and from multiple
   goroutines. It runs the WebSocket closing handshake,
-  bounded to 10 s after which the connection is closed, and returns after the reader, the writer and the pinger have returned, and after the
-  dispatcher too unless a handler is running (a `Close` from inside a
-  handler must not wait for itself); `Done` is closed when the dispatcher,
-  with its handler, has returned as well. Neither waits for the functions
+  bounded to 10 s after which the connection is closed, and returns after the reader, the writer and the pinger have returned (`IODone`), and after the
+  dispatcher too unless a handler is running (a `Close` must not wait for
+  application code); `Done` is closed when the dispatcher,
+  with its handler, has returned as well. No goroutine waits for the
+  others: the last I/O goroutine to return closes `IODone` (after the
+  owner's `OnIOEnd`, which removes a server's session and observes its
+  end), and the last of all closes `Done` (and calls `OnDone`). Neither waits for the functions
   registered with `ocpp.AfterResponse`: they may call `Close` or `Shutdown`
   themselves, so a wait for them could not end, and what they call on an
   ended endpoint fails at once. Pending and queued calls fail with
@@ -526,9 +544,12 @@ if ok {
   401 when authentication fails (with `WWW-Authenticate: Basic`), 409 and
   503 as above. A station that offers no supported subprotocol gets a
   completed handshake without one and an immediate close (T1).
-- `Shutdown(ctx)` stops accepting connections and closes the sessions with
-  status 1001 (going away). It returns when they have ended or `ctx` ends.
-  `Close` does not wait. `Serve` and `ListenAndServe` then return
+- `Shutdown(ctx)` stops accepting connections, drains the sessions (within
+  ctx and the response timeout) and closes them with status 1001 (going
+  away). It returns when their connections have closed or `ctx` ends; it
+  waits for no application code (handlers, session handlers,
+  observations), which is counted instead (`Stats().Lingering`), and no
+  goroutine of the library waits for it. `Close` does not wait. `Serve` and `ListenAndServe` then return
   `ocpp.ErrClosed`.
 
 ## Security
@@ -587,16 +608,23 @@ if ok {
 - **Decisions.** `WithDecisionObserver` receives every decision of the
   server's `Authenticator` and of the message authorizer, with its outcome
   (allowed, refused, failed, ended), error and duration.
-- **Recovered observations.** Metrics, frame observers, decision observers
-  and the client's state handler are wrapped in `internal/hooks` when set:
-  a panic is recovered and logged, and nothing is wrapped when they are
-  unset, so the unset path costs nothing.
+- **Observations off the workers.** Metrics, frame observers, decision
+  observers and the logger are wrapped in `internal/obsq` when set: each
+  observation is posted to one bounded queue per client or server (1024
+  entries, 4 MiB) and delivered in order by one goroutine of the library,
+  which exists only while there is something to deliver. What does not fit
+  is dropped and counted (`Stats().ObservationsDropped`), and the next
+  delivery logs the gap. A panic is recovered and logged; a `Goexit` ends
+  only the delivering goroutine. Nothing is wrapped when they are unset, so
+  the unset path costs nothing. The client's state handler, `OnConnect`
+  and `OnDisconnect` are reported in order through the delivery token
+  below, recovered by `internal/hooks`.
 - **Client state changes after the lock.** The client records each state
   change, `OnConnect`, `OnDisconnect` and its "connected" log line under its
   lock, as plain values in a queue, and reports them after the lock is
   released, in order, through a delivery token: whoever records a change
   and finds no delivery running reports the queue on its own goroutine
-  (`Connect`, `Close`), or on a goroutine of the library (the supervisor);
+  (`Connect`), or on a goroutine of the library (the supervisor, `Close`);
   a change made from the state handler is only appended. The queue is
   bounded: at 16 waiting changes `Connect` fails with `ErrBusy`, and the
   supervisor waits (or `Close` ends the wait) before it reports the next
@@ -693,6 +721,8 @@ Each choice can be revisited if an edition or erratum settles it.
 | A ping is not counted as lost while the connection's reader waits for room in the incoming queue | A pong is read only by the reader; while it waits, an unanswered ping says nothing about the peer. Counting it would end the session of a peer that answered at once, with the messages it had already sent. A connection that is half open is noticed when reading goes on |
 | A response that matches no pending CALL, and a CALLRESULTERROR, are logged and reported to `OnProtocolError` but not counted by `WithMaxBadMessages` | They are well-formed frames: a late response after a timeout is expected traffic. The bound is left to the application (LIMITATIONS.md) |
 | `Close` and `Done` do not wait for functions registered with `ocpp.AfterResponse` | They are application code that may itself call `Close` or `Shutdown` (a station that restarts after accepting a Reset); a wait for them from there could not end |
+| Observations are delivered asynchronously, dropped and counted when the bounded queue is full | One sink shared by all stations (the normal configuration) would otherwise let one station's traffic, or a stuck exporter, stall every other station, the accept loop and `Shutdown` (otfabric/engineering concurrency.md, "Observational") |
+| An incoming message's decision is waited for at most the response timeout | Its answer would come after the peer's own timeout; the abandoned decision stays counted until it returns |
 | The response timeout's error matches `ocpp.ErrTimeout` and `context.DeadlineExceeded`; a `Call` that ends with its caller's deadline returns that context's error, which does not match `ErrTimeout` | Code that treats every passed deadline alike finds the response timeout too; code that asks which of the two it was still can |
 | The wait of `WithIncomingRateLimit` for the next message is taken in steps of at most one hour | The time until the next token is computed as a floating-point number, which for a very low rate is beyond what a duration holds; bounding each step keeps the conversion defined on every platform and does not change when the message is dispatched |
 | Without `WithOriginPatterns`, a request whose Origin names another host is refused (403), before the authenticator runs | Cross-site WebSocket hijacking by a browser; stations send no Origin |

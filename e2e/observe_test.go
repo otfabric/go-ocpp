@@ -120,6 +120,10 @@ func TestObservability(t *testing.T) {
 	}
 	_ = c.Close()
 	eventually(t, "the session to end", func() bool { return disconnected.Load() == 1 })
+	// The observations are delivered from a goroutine of the library.
+	eventually(t, "the observations", func() bool {
+		return srvMetrics.disconnects.Load() == 1 && srvMetrics.failed.Load() == 1 && cliMetrics.disconnects.Load() == 1 && frames.Load() == 8
+	})
 
 	if intercepted.Load() != 4 {
 		t.Errorf("interceptors ran %d times, want 4", intercepted.Load())
