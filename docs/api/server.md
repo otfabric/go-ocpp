@@ -19,6 +19,8 @@ const (
 	DefaultResponseTimeout  = 30 * time.Second
 	DefaultMaxQueuedCalls   = 64
 	DefaultMaxMessageSize   = 64 << 10
+	// DefaultMaxAfterResponse is the default of WithMaxAfterResponse.
+	DefaultMaxAfterResponse = 1024
 )
 ```
 
@@ -81,7 +83,7 @@ type Authenticator interface {
 
 Authenticator decides whether a station may connect. It runs before the WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401, and the error is logged but not sent.
 
-Authenticate is called on the goroutine of the station's HTTP request, for several stations at once: at most WithMaxStations at a time, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves or WithHandshakeTimeout after it is called; it may block within it. An allow returned after the context ended refuses with HTTP 503. One that does not return keeps its place in that count until it does. The server does not recover it: when it does not return normally, the HTTP server that runs the request does, and the station is not admitted.
+Authenticate is called on the goroutine of the station's HTTP request, for several stations at once: at most WithMaxStations at a time, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves or WithHandshakeTimeout after it is called; it may block within it. An allow returned after the context ended refuses with HTTP 503. One that does not return keeps its place in that count until it does. One that panics or calls runtime.Goexit is recovered by the server, logged with its stack, and refuses (HTTP 500, DecisionFailed); its place is given back.
 
 #### func AnyOf
 
@@ -179,7 +181,7 @@ WithCallInterceptor wraps every CALL sent to a station.
 func WithDecisionObserver(f ocpp.DecisionObserver) Option
 ```
 
-WithDecisionObserver sets the function that receives every decision of the server's decision points: the Authenticator's about each connection it is asked about, and the message authorizer's about each message (ocpp.Decision, ocpp.DecisionObserver). It is called synchronously and must return at once; one that panics is recovered and logged.
+WithDecisionObserver sets the function that receives every decision of the server's decision points: the Authenticator's about each connection it is asked about, and the message authorizer's about each message (ocpp.Decision, ocpp.DecisionObserver). It is called on a goroutine of the server from the bounded queue of observations, like WithMetrics and WithFrameObserver; one that panics is recovered and logged.
 
 #### func WithFrameObserver
 
@@ -187,7 +189,7 @@ WithDecisionObserver sets the function that receives every decision of the serve
 func WithFrameObserver(f ocpp.FrameObserver) Option
 ```
 
-WithFrameObserver sees every frame sent and received. One that panics is recovered and logged (ocpp.FrameObserver).
+WithFrameObserver sees every frame sent and received. It is called on a goroutine of the server, with a copy of the frame, never on the connection's, so one that is slow holds up no connection: what does not fit the bounded queue of observations is dropped and counted (Stats.ObservationsDropped). One that panics is recovered and logged (ocpp.FrameObserver).
 
 #### func WithHandler
 
@@ -219,7 +221,7 @@ WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request heade
 func WithIncomingRateLimit(perSecond float64, burst int) Option
 ```
 
-WithIncomingRateLimit dispatches at most perSecond of a station's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue is full, reading from the connection waits too, and with it the answers to this end's own CALLs and the pongs (see WithPingInterval). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
+WithIncomingRateLimit dispatches at most perSecond of a station's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue (16 messages) is full, reading from the connection waits too, and with it the pongs (see WithPingInterval). While a CALL of the server awaits its answer, reading goes on, so that the answer is received, and the messages read are queued beyond that, up to 256 messages or 16 times the message size limit; a station that sends more than that while its answer is awaited has its connection closed with status 1008 (policy violation). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
 
 #### func WithLogger
 
@@ -228,6 +230,14 @@ func WithLogger(l *slog.Logger) Option
 ```
 
 WithLogger sets the logger. Without it nothing is logged.
+
+#### func WithMaxAfterResponse
+
+```go
+func WithMaxAfterResponse(n int) Option
+```
+
+WithMaxAfterResponse limits the functions registered with ocpp.AfterResponse that run at once, over all stations, to n, and an eighth of them (at least one) per station. A function over the limit is not run: AfterResponse returns false, and Stats.AfterResponseRefused counts it. Default DefaultMaxAfterResponse.
 
 #### func WithMaxBadMessages
 
@@ -259,7 +269,7 @@ WithMaxQueuedCalls sets how many calls to one station may wait for the outgoing 
 func WithMaxStations(n int) Option
 ```
 
-WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned, an eighth of them (at least one) per source: an IPv4 address, or an IPv6 /64, of the request's RemoteAddr (behind a reverse proxy, the proxy's). Further connections are refused with HTTP 503 (ErrStationLimit). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
+WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned, an eighth of them (at least one) per source: an IPv4 address, or an IPv6 /64, of the request's RemoteAddr (behind a reverse proxy, the proxy's). Further connections are refused with HTTP 503 (ErrStationLimit). A session that has ended while its application code still runs (a handler, onConnect, onDisconnect) counts until that code returns (Stats.Lingering). It also limits the message authorizer's decisions in progress on incoming messages, an eighth of them (at least one) per station; a message over that limit is refused at once, like one whose decision timed out (ocpp.DecisionTimedOut, Stats.DecisionsRefused). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
 
 #### func WithMessageAuthorizer
 
@@ -293,7 +303,7 @@ func WithPingInterval(d time.Duration) Option
 
 WithPingInterval makes the server send a WebSocket ping to every station every d, and treat a connection as lost when the pong does not arrive within d. Stations usually ping (WebSocketPingInterval); a CSMS that pings too notices half-open connections from its side. Zero (the default) sends no pings.
 
-A pong is read only while the connection is read. Reading waits while the queue of a station's incoming CALLs and SENDs is full (16 messages, behind a handler that is slower than the station sends, as a burst of OCPP 2.1 SENDs can be, or behind WithIncomingRateLimit): a ping sent in that time is not counted, and the next one goes out d later. A connection that is half open is then noticed once reading goes on.
+A pong is read only while the connection is read. Reading waits while the queue of a station's incoming CALLs and SENDs is full (16 messages, behind a handler that is slower than the station sends, as a burst of OCPP 2.1 SENDs can be, or behind WithIncomingRateLimit), unless a CALL of the server awaits its answer: a ping sent while reading waits is not counted, and the next one goes out d later. A connection that is half open is then noticed once reading goes on.
 
 #### func WithReplacePolicy
 
@@ -317,7 +327,7 @@ WithResponseTimeout sets how long a CALL to a station waits for its response.
 func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, error)) Option
 ```
 
-WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the session is removed. Either may be nil. They must not block for long. Both run on the goroutine of the HTTP request that carried the station's handshake. An onConnect that does not return normally is recovered and logged with its stack, and the session goes on; onDisconnect is not recovered by the server: the HTTP server that runs the request does that, when the session is already removed.
+WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned, and Shutdown does not wait for them. A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect that does not return normally is recovered and logged with its stack, and the session goes on; onDisconnect is not recovered by the server: the HTTP server that runs the request does that, when the session is already removed.
 
 #### func WithTLS
 
@@ -428,6 +438,22 @@ type Server struct {
 	// of it, a request is refused with HTTP 503 before the Authenticator
 	// is asked.
 
+	// active counts the ServeHTTP goroutines in the library's part of their
+	// work (admission, and the wait for a session's connection to close),
+	// which Shutdown waits for; not while they run onConnect or
+	// onDisconnect, which Shutdown does not wait for.
+
+	// lingering counts the sessions that have ended (or were replaced)
+	// whose application code still runs: a handler on their dispatcher, or
+	// onConnect or onDisconnect on their ServeHTTP. They count against
+	// WithMaxStations until it returns.
+
+	// obs delivers the observations (Metrics, the frame and decision
+	// observers, the log records) off the goroutines that make them.
+
+	// after and decisions bound the AfterResponse functions and the
+	// decisions of the message authorizer on incoming messages.
+
 }
 ```
 
@@ -447,7 +473,7 @@ New returns a Server.
 func (s *Server) Close() error
 ```
 
-Close is Shutdown without waiting: it stops accepting connections and starts closing every session with status 1001, and returns. The sessions end, and their goroutines return, when their closing handshakes have ended (within 10 s each); each session's Done says when, and Shutdown waits for all of them.
+Close is Shutdown without waiting: it stops accepting connections and starts closing every session with status 1001, and returns. The connections close when their closing handshakes have ended (within 10 s each), and a session's goroutines return then, its dispatcher with the handler it runs; each session's Done says when. Shutdown waits for the connections, not for the handlers.
 
 Close is safe to call more than once and from multiple goroutines: every call returns nil.
 
@@ -481,7 +507,9 @@ ServeHTTP accepts one station's WebSocket connection and serves it until it ends
 func (s *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown stops accepting connections and drains every session: new CALLs and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that have not started are no longer dispatched, and what is in flight (a CALL awaiting its answer, a handler that has started, a frame queued or being written) is finished, or ctx ends. It then closes every session with status 1001 (going away) and waits until they have ended or ctx ends.
+Shutdown stops accepting connections and drains every session: new CALLs and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that have not started are no longer dispatched, and what is in flight (a CALL awaiting its answer, a handler that has started, a frame queued or being written) is finished, or ctx ends, or the response timeout passes, after which an answer would come too late. It then closes every session with status 1001 (going away) and waits until their connections have closed (within the bound of the closing handshake) or ctx ends.
+
+It does not wait for application code: a handler that is still running, onConnect and onDisconnect (which may call Shutdown), Metrics and the other observations. What still runs is counted (Stats.Lingering) and no goroutine of the library waits for it.
 
 #### func (Server) Station
 
@@ -499,6 +527,14 @@ func (s *Server) Stations() []*Session
 
 Stations returns the current sessions, ordered by identity.
 
+#### func (Server) Stats
+
+```go
+func (s *Server) Stats() Stats
+```
+
+Stats returns the server's counts. It calls no application code.
+
 #### func (Server) Versions
 
 ```go
@@ -511,7 +547,10 @@ Versions returns the versions the server accepts, newest first.
 
 ```go
 type Session struct {
-	// contains filtered or unexported fields
+
+	// registered, holds and lingering are guarded by srv.mu
+	// (Server.closed, Server.release).
+
 }
 ```
 
@@ -613,7 +652,7 @@ SessionID returns a random identifier of this connection, for logs.
 func (s *Session) Shutdown(ctx context.Context) error
 ```
 
-Shutdown drains the session (new CALLs and SENDs fail with ocpp.ErrClosed, CALLs from the station that have not started are no longer dispatched), waits until what is in flight is done (a CALL awaiting its answer, a handler that has started, a frame queued or being written) or ctx ends, and then closes it like Close. It returns ctx.Err() when ctx ended first; the session is closed either way. Called from a handler of this session, it waits for that handler and so until ctx ends: close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
+Shutdown drains the session (new CALLs and SENDs fail with ocpp.ErrClosed, CALLs from the station that have not started are no longer dispatched), waits until what is in flight is done (a CALL awaiting its answer, a handler that has started, a frame queued or being written), ctx ends or the response timeout passes, and then closes it like Close. It returns ctx.Err() when ctx ended first, and context.DeadlineExceeded when the response timeout passed; the session is closed either way. Called from a handler of this session, it waits for that handler and so until ctx ends or the response timeout passes: close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
 
 #### func (Session) TLS
 
@@ -630,6 +669,42 @@ func (s *Session) Version() ocpp.Version
 ```
 
 Version returns the version negotiated for this connection.
+
+### type Stats
+
+```go
+type Stats struct {
+	// Sessions is the number of sessions (Stations).
+	Sessions int
+	// Lingering is the number of sessions that have ended but whose
+	// application code still runs: a handler, onConnect or onDisconnect
+	// that has not returned. Each still counts against WithMaxStations.
+	Lingering int
+	// ObservationsDropped counts the observations (Metrics callbacks,
+	// frame observer and decision observer calls, log records) dropped
+	// because the bounded queue that delivers them was full: an
+	// observation callback or log handler was slower than what was
+	// observed. The next delivery after a drop logs, at Warn, how many.
+	ObservationsDropped uint64
+	// AfterResponseRunning is the number of functions registered with
+	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
+	// AfterResponseRefused how many registrations were refused because the
+	// budget, or the station's share of it, was taken.
+	AfterResponseRunning int
+	AfterResponseRefused uint64
+	// DecisionsRunning is the number of decisions of the message authorizer
+	// about incoming messages that run, abandoned ones included;
+	// DecisionsRefused counts the incoming messages refused because none
+	// was free (WithMaxStations, an eighth per station), and
+	// DecisionsTimedOut those refused because the authorizer did not decide
+	// within the response timeout (ocpp.DecisionTimedOut).
+	DecisionsRunning  int
+	DecisionsRefused  uint64
+	DecisionsTimedOut uint64
+}
+```
+
+Stats are the server's own counts of what it bounds and drops (Server.Stats). They are kept by the library and do not depend on any callback of the application, so they stay accurate while an observation callback blocks.
 
 ### type StatusError
 
