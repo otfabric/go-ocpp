@@ -105,7 +105,9 @@ func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, er
 }
 
 // WithMaxStations limits the number of simultaneous sessions, and the
-// number of stations whose Authenticator has not yet returned. Further
+// number of stations whose Authenticator has not yet returned, an eighth of
+// them (at least one) per source: an IPv4 address, or an IPv6 /64, of the
+// request's RemoteAddr (behind a reverse proxy, the proxy's). Further
 // connections are refused with HTTP 503 (ErrStationLimit). When the server
 // listens itself with WithTLS (ListenAndServe, Serve) it also limits the
 // TLS handshakes in progress, an eighth of them (at least one) per source;

@@ -147,7 +147,7 @@ For each upgrade request, in this order:
 | No subprotocol in common | the handshake completes without a subprotocol and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2) | `ocpp.ErrUnsupportedVersion` |
 | Shutting down | HTTP 503 | `ocpp.ErrClosed` |
 | Same identity connected, `RejectNew` | HTTP 409 | `ErrAlreadyConnected` |
-| `WithMaxStations` reached, by sessions or by requests waiting for the `Authenticator` | HTTP 503 | `ErrStationLimit` |
+| `WithMaxStations` reached, by sessions or by requests waiting for the `Authenticator`, or a source's share of the latter | HTTP 503 | `ErrStationLimit` |
 | WebSocket upgrade, compression accepted when offered | — | the upgrade's error |
 
 Every refusal is logged at Warn (a failed authenticator at Error, with
@@ -218,8 +218,11 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   decision before the upgrade. It runs on the goroutine of the station's
   HTTP request, for several stations at once, holding nothing of the
   server's (no lock), within a budget and a deadline: at most
-  `WithMaxStations` requests wait for it at a time, and the next is refused
-  with HTTP 503 (`ErrStationLimit`) without asking it; its context ends when
+  `WithMaxStations` requests wait for it at a time, of which one source (an
+  IPv4 address, or an IPv6 /64, of `RemoteAddr`) has at most an eighth, at
+  least one; the next is refused with HTTP 503 (`ErrStationLimit`) without
+  asking it. Behind a reverse proxy `RemoteAddr` is the proxy's, so the
+  share is the proxy's: put a limit per client in front. Its context ends when
   the station leaves or `WithHandshakeTimeout` after it is called. One that
   does not return keeps its place in that budget until it does. `ConnectRequest` is the station's claim: `StationID` from the URL,
   the Basic credentials, the TLS state and the request.
@@ -251,7 +254,7 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
 | `WithTLS(cfg)` | none | TLS for `ListenAndServe` and `Serve` (profiles 2 and 3; `ClientAuth`, `ClientCAs` for 3), with handshakes counted and bounded in time; a mounted `Server`'s TLS is the application's |
 | `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request. An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on, and is removed and reported when it ends; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
 | `WithReplacePolicy(p)` | `ReplaceExisting` | Or `RejectNew` (HTTP 409) |
-| `WithMaxStations(n)` | 10 000 | Simultaneous sessions, and requests waiting for the `Authenticator`; then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed |
+| `WithMaxStations(n)` | 10 000 | Simultaneous sessions, and requests waiting for the `Authenticator` (an eighth per source); then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed |
 | `WithOriginPatterns(p...)` | none | Hosts besides the server's own that a browser's Origin may name |
 | `WithHandshakeTimeout(d)` | 10 s | The `Authenticator`'s context; the TLS handshake, reading the request headers, and an idle connection that was not upgraded (own listener only) |
 | `WithResponseTimeout(d)` | 30 s | Wait for a station's response |

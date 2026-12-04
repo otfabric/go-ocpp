@@ -259,7 +259,7 @@ WithMaxQueuedCalls sets how many calls to one station may wait for the outgoing 
 func WithMaxStations(n int) Option
 ```
 
-WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned. Further connections are refused with HTTP 503 (ErrStationLimit). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
+WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned, an eighth of them (at least one) per source: an IPv4 address, or an IPv6 /64, of the request's RemoteAddr (behind a reverse proxy, the proxy's). Further connections are refused with HTTP 503 (ErrStationLimit). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
 
 #### func WithMessageAuthorizer
 
@@ -421,10 +421,12 @@ type Server struct {
 
 	// connections past the checks, not yet registered
 	// the same, by identity
-	// deciding counts the requests whose Authenticator has not returned.
-	// It is taken before the Authenticator runs and released when it
-	// returns, also by panic or runtime.Goexit; at WithMaxStations a request
-	// is refused with HTTP 503 before the Authenticator is asked.
+	// deciding counts the requests whose Authenticator has not returned,
+	// and decidingBy the same by source (sourceOf). A unit of each is taken
+	// before the Authenticator runs and released when it returns, also by
+	// panic or runtime.Goexit; at WithMaxStations, or at a source's share
+	// of it, a request is refused with HTTP 503 before the Authenticator
+	// is asked.
 
 }
 ```

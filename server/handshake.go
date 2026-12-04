@@ -76,7 +76,7 @@ type refusal struct {
 func newTLSAcceptor(raw net.Listener, cfg *tls.Config, timeout time.Duration, budget int, log *slog.Logger, metrics ocpp.Metrics) *tlsAcceptor {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &tlsAcceptor{
-		raw: raw, cfg: cfg, timeout: timeout, max: budget, share: max(1, budget/8), log: log, metrics: metrics,
+		raw: raw, cfg: cfg, timeout: timeout, max: budget, share: shareOf(budget), log: log, metrics: metrics,
 		ctx: ctx, cancel: cancel, out: make(chan accepted), refusals: make(chan refusal, maxQueuedRefusals),
 		bySource: make(map[string]int), accepting: make(chan struct{}),
 	}
@@ -136,7 +136,7 @@ func (a *tlsAcceptor) accept() {
 // admit starts the handshake of conn if the budget and its source's share
 // have room, and closes it otherwise.
 func (a *tlsAcceptor) admit(conn net.Conn) {
-	src := sourceOf(conn.RemoteAddr())
+	src := sourceOf(conn.RemoteAddr().String())
 	a.mu.Lock()
 	var err error
 	switch {
@@ -232,13 +232,15 @@ func (a *tlsAcceptor) reportOverflow() {
 	}
 }
 
-// sourceOf is the source a connection's share of the handshake budget is
-// counted for: its IPv4 address, or the /64 of its IPv6 address. An
-// address that is not an IP address is a source of its own.
-func sourceOf(addr net.Addr) string {
-	ap, err := netip.ParseAddrPort(addr.String())
+// sourceOf is the source a connection's share of a budget (the TLS
+// handshakes, the requests waiting for the Authenticator) is counted for,
+// given its remote address: its IPv4 address, or the /64 of its IPv6
+// address. An address that is not an IP address and port is a source of
+// its own.
+func sourceOf(addr string) string {
+	ap, err := netip.ParseAddrPort(addr)
 	if err != nil {
-		return addr.String()
+		return addr
 	}
 	ip := ap.Addr().Unmap().WithZone("")
 	if ip.Is4() {
@@ -247,3 +249,7 @@ func sourceOf(addr net.Addr) string {
 	p, _ := ip.Prefix(64)
 	return p.String()
 }
+
+// shareOf is the most of a budget of n that one source may hold: an
+// eighth, at least one.
+func shareOf(n int) int { return max(1, n/8) }

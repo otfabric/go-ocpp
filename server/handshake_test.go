@@ -30,7 +30,7 @@ func TestSourceOf(t *testing.T) {
 		"192.0.2.255:65535":        "192.0.2.255",
 		"[2001:db8::1]:not a port": "[2001:db8::1]:not a port",
 	} {
-		if got := sourceOf(addr(in)); got != want {
+		if got := sourceOf(in); got != want {
 			t.Errorf("sourceOf(%q) = %q, want %q", in, got, want)
 		}
 	}
