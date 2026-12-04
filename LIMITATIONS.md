@@ -124,10 +124,19 @@ not decide, and what they leave to the application:
 - **A grant is not withdrawn by the library.** Neither the `Authenticator`
   nor the message authorizer is asked again during a connection; the
   application ends a session to end its admission.
-- **Pending authentications are not counted by `WithMaxStations`.** An
-  `Authenticator` that blocks holds its HTTP request, bounded by the
-  request's own context (the station leaving, the HTTP server's timeouts),
-  not by the station limit.
+- **An `Authenticator` that ignores its context holds its request.** Its
+  context ends at `WithHandshakeTimeout`, but Go cannot stop it: its
+  request's goroutine and its place in the `WithMaxStations` budget stay
+  taken until it returns, and while every place is taken new stations are
+  refused with HTTP 503.
+- **A `tls.Config` callback that ignores its context holds its place.**
+  With `WithTLS` on its own listener the server counts the TLS handshakes
+  (`WithMaxStations`, an eighth per source) and closes the connection at
+  `WithHandshakeTimeout`, but Go cannot stop a `GetCertificate` or
+  `VerifyPeerCertificate` that does not return: its goroutine and its
+  place stay taken until it returns. A `Server` mounted in an
+  `http.Server` of the application leaves the TLS handshake to that
+  server.
 - **A decision that blocks holds its connection's dispatcher.** The
   library does not time out the message authorizer; its context ends with
   the connection (incoming) or the caller's (outgoing).

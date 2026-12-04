@@ -43,7 +43,8 @@ var (
 	// ErrAlreadyConnected: RejectNew, and the identity has a session or a
 	// connection being admitted (HTTP 409).
 	ErrAlreadyConnected = errors.New("ocpp: station already connected")
-	// ErrStationLimit: WithMaxStations sessions exist (HTTP 503).
+	// ErrStationLimit: WithMaxStations sessions exist, or WithMaxStations
+	// stations wait for the Authenticator (HTTP 503).
 	ErrStationLimit = errors.New("ocpp: station limit reached")
 )
 ```
@@ -80,7 +81,7 @@ type Authenticator interface {
 
 Authenticator decides whether a station may connect. It runs before the WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401, and the error is logged but not sent.
 
-Authenticate is called on the goroutine of the station's HTTP request, for several stations at once; it may block, within the request's context. The server does not recover it: when it does not return normally, the HTTP server that runs the request does, and the station is not admitted.
+Authenticate is called on the goroutine of the station's HTTP request, for several stations at once: at most WithMaxStations at a time, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves or WithHandshakeTimeout after it is called; it may block within it. An allow returned after the context ended refuses with HTTP 503. One that does not return keeps its place in that count until it does. The server does not recover it: when it does not return normally, the HTTP server that runs the request does, and the station is not admitted.
 
 #### func AnyOf
 
@@ -210,7 +211,7 @@ WithHandlerInterceptor wraps the handling of every CALL from a station.
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds reading the HTTP request headers when the server listens itself (ListenAndServe, Serve).
+WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator, whoever listens.
 
 #### func WithIncomingRateLimit
 
@@ -258,7 +259,7 @@ WithMaxQueuedCalls sets how many calls to one station may wait for the outgoing 
 func WithMaxStations(n int) Option
 ```
 
-WithMaxStations limits the number of simultaneous sessions. Further connections are refused with HTTP 503.
+WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned. Further connections are refused with HTTP 503 (ErrStationLimit). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
 
 #### func WithMessageAuthorizer
 
@@ -324,7 +325,9 @@ WithSessionHandler sets functions called when a session starts and when it ends 
 func WithTLS(cfg *tls.Config) Option
 ```
 
-WithTLS makes ListenAndServe and Serve use TLS (security profiles 2 and 3; for profile 3 set ClientAuth and ClientCAs). It has no effect when the Server is mounted in an http.Server of the application, which then does TLS itself. MinVersion is raised to TLS 1.2 if it is lower.
+WithTLS makes ListenAndServe and Serve use TLS (security profiles 2 and 3; for profile 3 set ClientAuth and ClientCAs). They run the TLS handshakes themselves, counted and with a deadline (see Serve), so the callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run within that bound. MinVersion is raised to TLS 1.2 if it is lower.
+
+WithTLS has no effect when the Server is mounted in an http.Server of the application: the TLS handshake is then the application's, and neither this server's budget nor its deadline applies to it or to the callbacks of the application's tls.Config.
 
 #### func WithWriteTimeout
 
@@ -418,6 +421,10 @@ type Server struct {
 
 	// connections past the checks, not yet registered
 	// the same, by identity
+	// deciding counts the requests whose Authenticator has not returned.
+	// It is taken before the Authenticator runs and released when it
+	// returns, also by panic or runtime.Goexit; at WithMaxStations a request
+	// is refused with HTTP 503 before the Authenticator is asked.
 
 }
 ```
@@ -456,7 +463,7 @@ ListenAndServe listens on addr and serves stations until Shutdown or Close, afte
 func (s *Server) Serve(ln net.Listener) error
 ```
 
-Serve serves stations on ln until Shutdown or Close, after which it returns ocpp.ErrClosed. With WithTLS it serves TLS.
+Serve serves stations on ln until Shutdown or Close, after which it returns ocpp.ErrClosed. With WithTLS it serves TLS, and runs the TLS handshakes itself: WithMaxStations handshakes at a time, of which one source (an IPv4 address, or an IPv6 /64) has at most an eighth (at least one); a connection past either is closed at once and reported to Metrics.OnConnectFailed (ErrStationLimit). A handshake's context ends at WithHandshakeTimeout, or at Shutdown or Close, and its connection is closed then, also while a callback of the tls.Config (GetCertificate, VerifyPeerCertificate, ...) ignores the context; such a callback keeps its place until it returns.
 
 #### func (Server) ServeHTTP
 

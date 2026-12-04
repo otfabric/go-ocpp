@@ -58,7 +58,8 @@ var (
 	// ErrAlreadyConnected: RejectNew, and the identity has a session or a
 	// connection being admitted (HTTP 409).
 	ErrAlreadyConnected = errors.New("ocpp: station already connected")
-	// ErrStationLimit: WithMaxStations sessions exist (HTTP 503).
+	// ErrStationLimit: WithMaxStations sessions exist, or WithMaxStations
+	// stations wait for the Authenticator (HTTP 503).
 	ErrStationLimit = errors.New("ocpp: station limit reached")
 )
 
@@ -72,6 +73,11 @@ type Server struct {
 	sessions  map[string]*Session
 	admitting int            // connections past the checks, not yet registered
 	inFlight  map[string]int // the same, by identity
+	// deciding counts the requests whose Authenticator has not returned.
+	// It is taken before the Authenticator runs and released when it
+	// returns, also by panic or runtime.Goexit; at WithMaxStations a request
+	// is refused with HTTP 503 before the Authenticator is asked.
+	deciding  int
 	closing   bool
 	listeners []*http.Server
 	active    sync.WaitGroup
@@ -216,6 +222,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.o.auth != nil {
+		if !s.reserveDecision(w, log, info) {
+			return
+		}
 		outcome, err := s.authenticate(w, r, id, info, log)
 		switch {
 		case outcome == ocpp.DecisionFailed:
@@ -367,13 +376,18 @@ func (s *Server) ended(sess *Session, info ocpp.ConnInfo, log *slog.Logger) {
 // authenticate asks the Authenticator about the station's request and
 // reports the decision. It returns how the decision ended, and the error
 // that refuses: the Authenticator's (DecisionRefused), or one wrapping
-// ocpp.ErrDecisionEnded when it allowed after the request's context ended
-// or Shutdown began (DecisionEnded). An Authenticator that does not return
-// normally (DecisionFailed) is refused here, with HTTP 500: a panic is
-// recovered; after runtime.Goexit the refusal is deferred code of this
-// goroutine, which then ends, and the HTTP server closes the connection.
+// ocpp.ErrDecisionEnded when it allowed after its context ended (the
+// request's, or WithHandshakeTimeout after it started) or Shutdown began
+// (DecisionEnded). An Authenticator that does not return normally
+// (DecisionFailed) is refused here, with HTTP 500: a panic is recovered;
+// after runtime.Goexit the refusal is deferred code of this goroutine,
+// which then ends, and the HTTP server closes the connection. The unit of
+// reserveDecision is released when the Authenticator returns, however it
+// returns.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string, info ocpp.ConnInfo, log *slog.Logger) (outcome ocpp.DecisionOutcome, err error) {
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), s.o.handshakeTimeout)
+	defer cancel()
 	user, pass, hasBasic := r.BasicAuth()
 	req := ConnectRequest{
 		StationID: id, Username: user, Password: Secret(pass), HasBasicAuth: hasBasic,
@@ -381,6 +395,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string,
 	}
 	returned := false
 	defer func() {
+		s.releaseDecision()
 		if p := recover(); p != nil {
 			log.Error("authenticator did not return normally; refused", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
 			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: %v", ocpp.ErrHandlerPanic, p)
@@ -396,9 +411,14 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string,
 				fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
 		}
 	}()
-	err = s.o.auth.Authenticate(r.Context(), req)
+	err = s.o.auth.Authenticate(ctx, req)
 	returned = true
+	// The handshake timeout passed while the authenticator ran: whatever it
+	// returned, the decision came too late (HTTP 503).
+	late := ctx.Err() != nil && r.Context().Err() == nil
 	switch {
+	case late:
+		return ocpp.DecisionEnded, fmt.Errorf("%w: no decision within the handshake timeout: %w", ocpp.ErrDecisionEnded, ctx.Err())
 	case err != nil:
 		return ocpp.DecisionRefused, err
 	case r.Context().Err() != nil:
@@ -409,6 +429,36 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string,
 		return ocpp.DecisionEnded, fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, ocpp.ErrClosed)
 	}
 	return ocpp.DecisionAllowed, nil
+}
+
+// reserveDecision takes one unit of the Authenticator's budget for the
+// request, or refuses it with HTTP 503 at once: when the server is closing,
+// or when WithMaxStations requests already wait for the Authenticator.
+// authenticate releases the unit.
+func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo) bool {
+	s.mu.Lock()
+	switch {
+	case s.closing:
+		s.mu.Unlock()
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "shutting down", ocpp.ErrClosed)
+		return false
+	case s.deciding >= s.o.maxStations:
+		n := s.deciding
+		s.mu.Unlock()
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
+			fmt.Errorf("%w: %d authentications in progress", ErrStationLimit, n))
+		return false
+	}
+	s.deciding++
+	s.mu.Unlock()
+	return true
+}
+
+// releaseDecision returns the unit reserveDecision took.
+func (s *Server) releaseDecision() {
+	s.mu.Lock()
+	s.deciding--
+	s.mu.Unlock()
 }
 
 func (s *Server) isClosing() bool {
@@ -513,7 +563,15 @@ func (s *Server) ListenAndServe(addr string) error {
 }
 
 // Serve serves stations on ln until Shutdown or Close, after which it
-// returns ocpp.ErrClosed. With WithTLS it serves TLS.
+// returns ocpp.ErrClosed. With WithTLS it serves TLS, and runs the TLS
+// handshakes itself: WithMaxStations handshakes at a time, of which one
+// source (an IPv4 address, or an IPv6 /64) has at most an eighth (at
+// least one); a connection past either is closed at once and reported to
+// Metrics.OnConnectFailed (ErrStationLimit). A handshake's context ends at
+// WithHandshakeTimeout, or at Shutdown or Close, and its connection is
+// closed then, also while a callback of the tls.Config (GetCertificate,
+// VerifyPeerCertificate, ...) ignores the context; such a callback keeps
+// its place until it returns.
 func (s *Server) Serve(ln net.Listener) error {
 	if s.o.tlsConfig != nil {
 		cfg := s.o.tlsConfig.Clone()
@@ -521,7 +579,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		cfg.NextProtos = []string{"http/1.1"}
-		ln = tls.NewListener(ln, cfg)
+		ln = newTLSAcceptor(ln, cfg, s.o.handshakeTimeout, s.o.maxStations, s.log, s.o.metrics)
 	}
 	// IdleTimeout: a connection that is not upgraded (a request the
 	// WebSocket handshake refused) does not stay open waiting for another.

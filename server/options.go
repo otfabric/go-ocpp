@@ -104,8 +104,12 @@ func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, er
 	return func(o *options) { o.onConnect, o.onDisconnect = onConnect, onDisconnect }
 }
 
-// WithMaxStations limits the number of simultaneous sessions. Further
-// connections are refused with HTTP 503.
+// WithMaxStations limits the number of simultaneous sessions, and the
+// number of stations whose Authenticator has not yet returned. Further
+// connections are refused with HTTP 503 (ErrStationLimit). When the server
+// listens itself with WithTLS (ListenAndServe, Serve) it also limits the
+// TLS handshakes in progress, an eighth of them (at least one) per source;
+// see Serve.
 func WithMaxStations(n int) Option { return func(o *options) { o.maxStations = n } }
 
 // WithReplacePolicy sets the policy for a second connection with the same
@@ -113,9 +117,15 @@ func WithMaxStations(n int) Option { return func(o *options) { o.maxStations = n
 func WithReplacePolicy(p ReplacePolicy) Option { return func(o *options) { o.replace = p } }
 
 // WithTLS makes ListenAndServe and Serve use TLS (security profiles 2 and
-// 3; for profile 3 set ClientAuth and ClientCAs). It has no effect when the
-// Server is mounted in an http.Server of the application, which then does
-// TLS itself. MinVersion is raised to TLS 1.2 if it is lower.
+// 3; for profile 3 set ClientAuth and ClientCAs). They run the TLS
+// handshakes themselves, counted and with a deadline (see Serve), so the
+// callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run within
+// that bound. MinVersion is raised to TLS 1.2 if it is lower.
+//
+// WithTLS has no effect when the Server is mounted in an http.Server of
+// the application: the TLS handshake is then the application's, and
+// neither this server's budget nor its deadline applies to it or to the
+// callbacks of the application's tls.Config.
 func WithTLS(cfg *tls.Config) Option { return func(o *options) { o.tlsConfig = cfg } }
 
 // WithLogger sets the logger. Without it nothing is logged.
@@ -125,8 +135,9 @@ func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l 
 // recovered and logged with its stack (ocpp.Metrics).
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
-// WithHandshakeTimeout bounds reading the HTTP request headers when the
-// server listens itself (ListenAndServe, Serve).
+// WithHandshakeTimeout bounds the TLS handshake and reading the HTTP
+// request headers when the server listens itself (ListenAndServe, Serve),
+// and the context of the Authenticator, whoever listens.
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *options) { o.handshakeTimeout = d }
 }

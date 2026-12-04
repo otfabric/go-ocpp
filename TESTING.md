@@ -102,6 +102,21 @@ the full C1-C12 matrix of the other callbacks is not yet listed here.
 | C10 | `TestStateHandlerGoexit` | a `runtime.Goexit` in the handler (on `Connect`, and on a goroutine of the library) or in `OnConnect` ends only its goroutine; an abandoned `Connect` is reported as failed, the next changes are reported, and `Close` returns |
 | C11 | `TestStateHandlerBlocks` | `Close` returns while the handler blocks; the one goroutine left is the handler's (no supervisor, reader, writer or dispatcher); once released it is told of `Closed`, and the leak check finds nothing |
 
+### Admission of stations (policy 1.8)
+
+The `Authenticator` and, on the server's own listener with `WithTLS`, the
+callbacks of the `tls.Config` run counted and with a deadline
+(`e2e/admission_test.go`, `e2e/tlsadmission_test.go`).
+
+| Row | Test | What it shows |
+|---|---|---|
+| C1 | `TestAuthenticatorDeadline` | the `Authenticator`'s context ends at `WithHandshakeTimeout`; a late allow is refused |
+| C1, C5 | `TestTLSHandshakeShareOfOneSource` | one source (an IPv4 address, or an IPv6 /64) has at most an eighth of the handshake budget: the next connection is closed at once and reported, while another source's handshake completes |
+| C5 | `TestAuthenticatorBudget` | with the budget of pending authentications taken, the next station gets HTTP 503 at once and the `Authenticator` is not asked; an admitted session is served |
+| C5 | `TestTLSHandshakeBudget` | at `WithMaxStations` handshakes in progress the next connection is closed at once; every refusal is reported, also while the report blocks |
+| C4 | `TestShutdownEndsTLSHandshakes`, `TestAuthenticatorNotAskedAfterShutdown` | `Shutdown` ends the handshakes in progress and their callbacks' contexts, and does not wait for a callback that ignores it; after `Shutdown` began the `Authenticator` is not asked |
+| C11 | `TestTLSHandshakeDeadlineClosesTheConnection` | the deadline closes the connection while `GetCertificate` ignores it; the callback keeps its place until it returns, and the place is free after |
+
 ## Ownership
 
 Who owns a slice that crosses the API is stated where it crosses (the doc
