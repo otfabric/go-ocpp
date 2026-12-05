@@ -495,11 +495,11 @@ func TestFloodWhileHandling(t *testing.T) {
 		}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for len(e.incoming) < cap(e.incoming) && time.Now().Before(deadline) {
+	for e.queued() < incomingQueue && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if len(e.incoming) != cap(e.incoming) {
-		t.Fatalf("incoming queue at %d of %d", len(e.incoming), cap(e.incoming))
+	if e.queued() != incomingQueue {
+		t.Fatalf("incoming queue at %d of %d", e.queued(), incomingQueue)
 	}
 	_ = e.Close()
 	close(block)

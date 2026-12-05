@@ -193,7 +193,14 @@ func (e *Endpoint) roundTrip(ctx context.Context, info ocpp.CallInfo, payload js
 	p := &pendingCall{id: info.MessageID, action: info.Action, info: info, sent: time.Now(), ch: make(chan callResult, 1)}
 	e.mu.Lock()
 	e.pending = p
+	e.awaiting.Store(true)
 	e.mu.Unlock()
+	// A reader that waits for room in the incoming queue reads on now, so
+	// that it reads the response (enqueue).
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
 
 	e.unwritten.Add(1)
 	select {
@@ -265,6 +272,7 @@ func (e *Endpoint) complete(p *pendingCall, r callResult, untakenOnly bool) {
 		return
 	}
 	e.pending = nil
+	e.awaiting.Store(false)
 	if p.timer != nil {
 		p.timer.Stop()
 	}

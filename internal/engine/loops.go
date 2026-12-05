@@ -57,23 +57,101 @@ func (e *Endpoint) readLoop() {
 }
 
 // enqueue hands an incoming CALL or SEND to the dispatcher, and reports false
-// when the endpoint ended first. When the queue is full the reader waits
-// here for room and reads nothing meanwhile: no pong either, which
-// readerWaits tells pingLoop (odd while the reader waits).
+// when the endpoint ended first.
+//
+// While an outgoing CALL awaits its response the reader never waits here:
+// it keeps the frame, beyond the incoming queue, so that it goes on reading
+// and reads the response (a response that arrived is never reported as a
+// timeout). It keeps at most maxOverflow frames more, of at most
+// maxOverflowFrames times the size limit together; a peer past that sends
+// more than OCPP lets it (one CALL outstanding; SENDs while its own handler
+// is busy) and the connection is closed with 1008.
+//
+// Otherwise, when the queue is full, the reader waits here for room, or for
+// a CALL that awaits its response, and reads nothing meanwhile: no pong
+// either, which readerWaits tells pingLoop (odd while the reader waits).
 func (e *Endpoint) enqueue(f ocppj.Frame) bool {
+	size := len(f.Payload)
+	limit := e.cfg.Limits.MaxFrameSize
+	if limit <= 0 {
+		limit = defaultFrameSize
+	}
+	for {
+		awaiting := e.awaiting.Load()
+		e.inMu.Lock()
+		n := len(e.inQ)
+		if n < incomingQueue || (awaiting && n < incomingQueue+maxOverflow && e.inBytes+size <= maxOverflowFrames*limit) {
+			e.inQ = append(e.inQ, f)
+			e.inBytes += size
+			e.inMu.Unlock()
+			select {
+			case e.inReady <- struct{}{}:
+			default:
+			}
+			return true
+		}
+		e.inMu.Unlock()
+		if awaiting {
+			err := fmt.Errorf("%w: %d messages wait for the dispatcher while a response is awaited", ocpp.ErrProtocol, n)
+			e.cfg.Metrics.OnProtocolError(e.cfg.Info, err)
+			e.log.Warn("closing: too many messages queued", "error", err)
+			e.shutdown(lost(err), transport.StatusPolicy, "too many messages queued")
+			return false
+		}
+		e.readerWaits.Add(1)
+		select {
+		case <-e.inRoom:
+		case <-e.wake:
+		case <-e.ctx.Done():
+			e.readerWaits.Add(1)
+			return false
+		}
+		e.readerWaits.Add(1)
+	}
+}
+
+// next takes the next incoming CALL or SEND, waiting for one until the
+// endpoint ends; it reports false then, once none is queued.
+func (e *Endpoint) next() (ocppj.Frame, bool) {
+	for {
+		if f, ok := e.take1(); ok {
+			return f, true
+		}
+		select {
+		case <-e.inReady:
+		case <-e.ctx.Done():
+			return e.take1()
+		}
+	}
+}
+
+// take1 takes the next incoming CALL or SEND, if one is queued.
+func (e *Endpoint) take1() (ocppj.Frame, bool) {
+	e.inMu.Lock()
+	if len(e.inQ) == 0 {
+		e.inMu.Unlock()
+		return ocppj.Frame{}, false
+	}
+	f := e.inQ[0]
+	e.inQ[0] = ocppj.Frame{}
+	e.inQ = e.inQ[1:]
+	if len(e.inQ) == 0 {
+		e.inQ = nil
+	}
+	e.inBytes -= len(f.Payload)
+	e.inMu.Unlock()
 	select {
-	case e.incoming <- f:
-		return true
+	case e.inRoom <- struct{}{}:
 	default:
 	}
-	e.readerWaits.Add(1)
-	defer e.readerWaits.Add(1)
-	select {
-	case e.incoming <- f:
-		return true
-	case <-e.ctx.Done():
-		return false
-	}
+	return f, true
+}
+
+// queued returns how many incoming CALLs and SENDs wait for the dispatcher.
+func (e *Endpoint) queued() int {
+	e.inMu.Lock()
+	defer e.inMu.Unlock()
+	return len(e.inQ)
 }
 
 // malformed handles a frame that does not decode (SPECIFICATIONS.md T3, T9):
@@ -230,41 +308,39 @@ func (e *Endpoint) sendResult(f ocppj.Frame) {
 
 func (e *Endpoint) dispatchLoop() {
 	for {
-		select {
-		case f := <-e.incoming:
-			if e.limiter != nil && !e.limiter.wait(e.ctx) {
-				// Ended while waiting: deliver this SEND and those queued.
-				if f.Type == ocppj.Send {
-					e.dispatch(context.WithoutCancel(e.ctx), f, false)
-				} else {
-					e.handling.Add(-1)
-				}
-				e.deliverReceivedSends()
-				return
+		f, ok := e.next()
+		if !ok {
+			return
+		}
+		if e.limiter != nil && !e.limiter.wait(e.ctx) {
+			// Ended while waiting: deliver this SEND and those queued.
+			if f.Type == ocppj.Send {
+				e.dispatch(context.WithoutCancel(e.ctx), f, false)
+			} else {
+				e.handling.Add(-1)
 			}
-			// Counted before draining is checked, so that a Drain that
-			// begins after the check sees this message as started (Idle).
-			e.active.Add(1)
-			if e.draining.Load() || e.ctx.Err() != nil {
-				// A CALL that has not started is not answered any more, while
-				// draining or once the endpoint has ended. A SEND needs no
-				// answer and is delivered, but does not count as in flight: a
-				// peer that keeps sending must not keep a drain from ending.
-				// Its handler gets a context that the Close ending the drain
-				// does not cancel, as for the SENDs delivered after the end.
-				e.active.Add(-1)
-				if f.Type == ocppj.Send {
-					e.dispatch(context.WithoutCancel(e.ctx), f, false)
-				} else {
-					e.handling.Add(-1)
-				}
-				continue
-			}
-			e.dispatch(e.ctx, f, true)
-		case <-e.ctx.Done():
 			e.deliverReceivedSends()
 			return
 		}
+		// Counted before draining is checked, so that a Drain that
+		// begins after the check sees this message as started (Idle).
+		e.active.Add(1)
+		if e.draining.Load() || e.ctx.Err() != nil {
+			// A CALL that has not started is not answered any more, while
+			// draining or once the endpoint has ended. A SEND needs no
+			// answer and is delivered, but does not count as in flight: a
+			// peer that keeps sending must not keep a drain from ending.
+			// Its handler gets a context that the Close ending the drain
+			// does not cancel, as for the SENDs delivered after the end.
+			e.active.Add(-1)
+			if f.Type == ocppj.Send {
+				e.dispatch(context.WithoutCancel(e.ctx), f, false)
+			} else {
+				e.handling.Add(-1)
+			}
+			continue
+		}
+		e.dispatch(e.ctx, f, true)
 	}
 }
 
@@ -275,6 +351,10 @@ func (e *Endpoint) dispatchLoop() {
 // (started before a drain).
 func (e *Endpoint) dispatch(ctx context.Context, f ocppj.Frame, counted bool) {
 	e.inHandler.Store(true)
+	if e.ctx.Err() != nil {
+		// Application code after the end: Close does not wait for it.
+		e.lateAppOnce.Do(func() { close(e.lateApp) })
+	}
 	defer func() {
 		e.inHandler.Store(false)
 		if counted {
@@ -297,15 +377,14 @@ func (e *Endpoint) dispatch(ctx context.Context, f ocppj.Frame, counted bool) {
 func (e *Endpoint) deliverReceivedSends() {
 	ctx := context.WithoutCancel(e.ctx)
 	for {
-		select {
-		case f := <-e.incoming:
-			if f.Type == ocppj.Send {
-				e.dispatch(ctx, f, false)
-			} else {
-				e.handling.Add(-1)
-			}
-		default:
+		f, ok := e.take1()
+		if !ok {
 			return
+		}
+		if f.Type == ocppj.Send {
+			e.dispatch(ctx, f, false)
+		} else {
+			e.handling.Add(-1)
 		}
 	}
 }
@@ -364,7 +443,7 @@ func (e *Endpoint) handleSend(ctx context.Context, f ocppj.Frame) {
 func (e *Endpoint) handle(f ocppj.Frame) {
 	start := time.Now()
 	info := ocpp.CallInfo{ConnInfo: e.cfg.Info, Action: f.Action, MessageID: f.ID, Direction: ocpp.Incoming}
-	hctx, afterList := after.With(e.ctx)
+	hctx, afterList := after.With(e.ctx, e.cfg.AfterBudget)
 	var result json.RawMessage
 	var err error
 	returned := false
@@ -381,7 +460,7 @@ func (e *Endpoint) handle(f ocppj.Frame) {
 		// is queued: the writer sends queued results before new CALLs, so
 		// what they send goes out after the response.
 		if fs := afterList.Take(); len(fs) > 0 {
-			go e.runAfter(f, fs)
+			go e.runAfter(f, fs, afterList)
 		}
 	}()
 	if err = e.authorizeIncoming(e.ctx, info, f); err != nil {
@@ -454,21 +533,23 @@ func (e *Endpoint) intercept(ctx context.Context, info ocpp.CallInfo, f ocppj.Fr
 // ocpp.AfterResponse, in order, on the goroutine it is started on. Each is
 // application code: one that does not return normally is recovered, logged
 // with its stack, and the next one runs. Neither Done nor Close waits for
-// this goroutine (see Done).
+// this goroutine (see Done). Each function holds a unit of the AfterBudget
+// until it returns, however it returns (l.Release).
 //
 // A function that calls runtime.Goexit ends this goroutine; the functions
 // registered after it then run on a new one, in order.
-func (e *Endpoint) runAfter(f ocppj.Frame, fs []func()) {
+func (e *Endpoint) runAfter(f ocppj.Frame, fs []func(), l *after.List) {
 	for i, fn := range fs {
 		func() {
 			returned := false
 			defer func() {
+				l.Release()
 				if r := recover(); r != nil {
 					_ = e.recoveredFrom("function registered with AfterResponse did not return normally", f, r)
 				} else if !returned {
 					e.log.Error("function registered with AfterResponse did not return normally (runtime.Goexit)", "action", f.Action, "message_id", f.ID)
 					if rest := fs[i+1:]; len(rest) > 0 {
-						go e.runAfter(f, rest)
+						go e.runAfter(f, rest, l)
 					}
 				}
 			}()

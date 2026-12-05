@@ -68,9 +68,9 @@ func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 // ends when the station leaves or WithHandshakeTimeout after it is called;
 // it may block within it. An allow returned after the context ended
 // refuses with HTTP 503. One that does not return keeps its place in that
-// count until it does.
-// The server does not recover it: when it does not return normally, the
-// HTTP server that runs the request does, and the station is not admitted.
+// count until it does. One that panics or calls runtime.Goexit is
+// recovered by the server, logged with its stack, and refuses (HTTP 500,
+// DecisionFailed); its place is given back.
 type Authenticator interface {
 	Authenticate(ctx context.Context, r ConnectRequest) error
 }

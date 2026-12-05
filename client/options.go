@@ -18,6 +18,8 @@ const (
 	DefaultResponseTimeout  = 30 * time.Second
 	DefaultMaxQueuedCalls   = 64
 	DefaultMaxMessageSize   = 64 << 10
+	// DefaultMaxAfterResponse is the default of WithMaxAfterResponse.
+	DefaultMaxAfterResponse = 64
 )
 
 // Option configures a Client.
@@ -52,6 +54,7 @@ type options struct {
 	authorizer         ocpp.MessageAuthorizer
 	authorizerSet      bool
 	decisionObserver   ocpp.DecisionObserver
+	maxAfterResponse   int
 }
 
 // WithVersions sets the OCPP versions the client offers, in order of
@@ -162,7 +165,8 @@ func (r Reconnect) check() error {
 // connection, a redial) are reported from a goroutine of the library.
 // Connect reports Connecting before it dials. Metrics.OnConnect and
 // OnDisconnect, and the "connected" log line, are reported the same way, in
-// order with the state changes.
+// order with the state changes. Close reports Closed from a goroutine of
+// the library and does not wait for it.
 //
 // State and Err are the client's current values, which may be later than
 // the change being reported: the arguments are that change. The handler may
@@ -185,11 +189,19 @@ func WithStateHandler(f func(state ocpp.State, err error)) Option {
 	return func(o *options) { o.stateHandler = f }
 }
 
-// WithLogger sets the logger. Without it nothing is logged.
+// WithLogger sets the logger. Without it nothing is logged. Its handler is
+// called from the bounded queue of observations (WithMetrics), never on the
+// goroutines of the connection or of the supervisor.
 func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
 
-// WithMetrics sets the metrics callbacks. A callback that panics is
-// recovered and logged with its stack (ocpp.Metrics).
+// WithMetrics sets the metrics callbacks. OnConnect and OnDisconnect are
+// reported in order with the state changes (WithStateHandler); the others
+// are called on a goroutine of the client from a bounded queue of
+// observations, never on the goroutines of the connection or of the
+// supervisor that redials, so one that is slow holds up neither: what does
+// not fit the queue is dropped and counted (Stats.ObservationsDropped), and
+// the next delivery logs how many. A callback that panics is recovered and
+// logged with its stack (ocpp.Metrics).
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
 // WithHandshakeTimeout bounds the dial, TLS and WebSocket handshakes.
@@ -226,9 +238,10 @@ func WithWriteTimeout(d time.Duration) Option { return func(o *options) { o.writ
 // A pong is read only while the connection is read. Reading waits while
 // the queue of incoming CALLs and SENDs is full (16 messages, behind a
 // handler that is slower than the CSMS sends, or behind
-// WithIncomingRateLimit): a ping sent in that time is not counted, and the
-// next one goes out d later. A connection that is half open is then noticed
-// once reading goes on.
+// WithIncomingRateLimit), unless a CALL of the client awaits its answer: a
+// ping sent while reading waits is not counted, and the next one goes out d
+// later. A connection that is half open is then noticed once reading goes
+// on.
 func WithPingInterval(d time.Duration) Option { return func(o *options) { o.pingInterval = d } }
 
 // WithMaxBadMessages closes the connection with status 1008 once n
@@ -248,9 +261,13 @@ func WithHeader(name, value string) Option {
 // WithIncomingRateLimit dispatches at most perSecond of the CSMS's incoming
 // CALLs and SENDs a second, in bursts of up to burst. Messages over the
 // rate wait: none is refused, since OCPP has no error for "too many";
-// once the bounded incoming queue is full, reading from the connection
-// waits too, and with it the answers to this end's own CALLs and the pongs
-// (see WithPingInterval). Zero (the default) sets no limit. perSecond must
+// once the bounded incoming queue (16 messages) is full, reading from the
+// connection waits too, and with it the pongs (see WithPingInterval). While
+// a CALL of the client awaits its answer, reading goes on, so that the
+// answer is received, and the messages read are queued beyond that, up to
+// 256 messages or 16 times the message size limit; a CSMS that sends more
+// than that while its answer is awaited has the connection closed with
+// status 1008 (policy violation). Zero (the default) sets no limit. perSecond must
 // be a finite number and not negative, or New returns ErrInvalidOption; a
 // rate may be as low as one message in many hours.
 func WithIncomingRateLimit(perSecond float64, burst int) Option {
@@ -267,8 +284,9 @@ func WithHandlerInterceptor(i ocpp.Interceptor) Option {
 	return func(o *options) { o.handlerInterceptor = i }
 }
 
-// WithFrameObserver sees every frame sent and received. One that panics is
-// recovered and logged (ocpp.FrameObserver).
+// WithFrameObserver sees every frame sent and received, with a copy of
+// it, from the bounded queue of observations (WithMetrics). One that panics
+// is recovered and logged (ocpp.FrameObserver).
 func WithFrameObserver(f ocpp.FrameObserver) Option {
 	return func(o *options) { o.frameObserver = f }
 }
@@ -289,8 +307,14 @@ func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option {
 
 // WithDecisionObserver sets the function that receives every decision of
 // the message authorizer (ocpp.Decision, ocpp.DecisionObserver). It is
-// called synchronously and must return at once; one that panics is
-// recovered and logged.
+// called from the bounded queue of observations (WithMetrics); one that
+// panics is recovered and logged.
 func WithDecisionObserver(f ocpp.DecisionObserver) Option {
 	return func(o *options) { o.decisionObserver = f }
 }
+
+// WithMaxAfterResponse limits the functions registered with
+// ocpp.AfterResponse that run at once to n. A function over the limit is
+// not run: AfterResponse returns false, and Stats.AfterResponseRefused
+// counts it. Default DefaultMaxAfterResponse.
+func WithMaxAfterResponse(n int) Option { return func(o *options) { o.maxAfterResponse = n } }

@@ -24,6 +24,7 @@ import (
 	"github.com/otfabric/go-ocpp"
 	"github.com/otfabric/go-ocpp/internal/engine"
 	"github.com/otfabric/go-ocpp/internal/hooks"
+	"github.com/otfabric/go-ocpp/internal/obsq"
 	"github.com/otfabric/go-ocpp/internal/transport"
 	"github.com/otfabric/go-ocpp/ocppj"
 )
@@ -57,8 +58,27 @@ type Client struct {
 	closed  bool
 	closeCh chan struct{}
 	// doneCh is closed once the client is closed and its goroutines have
-	// returned (Done).
-	doneCh chan struct{}
+	// returned (Done), by the last of them: Close (closeReturned), the
+	// supervisor (superRunning) and the dispatchers of the connections
+	// (liveEndpoints), all guarded by mu (maybeDoneLocked).
+	doneCh        chan struct{}
+	doneClosed    bool
+	closeReturned bool
+	superRunning  bool
+	liveEndpoints int
+	// dialing is set while the supervisor dials: Close does not wait for a
+	// dial, whose transport and TLS callbacks are the application's.
+	dialing bool
+
+	// obs delivers the observations off the goroutines that make them;
+	// stateMetrics is the application's Metrics, recovered, for OnConnect
+	// and OnDisconnect, which are reported in order with the state changes.
+	obs          *obsq.Queue
+	stateMetrics ocpp.Metrics
+	// after and decisions bound the AfterResponse functions and the
+	// decisions of the message authorizer on incoming messages.
+	after, decisions *engine.Limit
+	decisionTimeouts atomic.Uint64
 	// redial is the back-off a redial loop finishes with after
 	// SetReconnect(nil); nil until then.
 	redial    *Reconnect
@@ -84,6 +104,11 @@ type Client struct {
 	// it.
 	reporting bool
 }
+
+// maxDecisions bounds the decisions of the message authorizer about
+// incoming messages that run at once, abandoned ones (past the response
+// timeout) included: a message beyond it is refused at once.
+const maxDecisions = 16
 
 // maxUndelivered bounds the events waiting to be reported while the state
 // handler or a connection metric does not return: a Connect that would add
@@ -189,22 +214,48 @@ func New(rawURL string, opts ...Option) (*Client, error) {
 			return nil, err
 		}
 	}
-	log := o.logger
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+	if o.maxAfterResponse <= 0 {
+		o.maxAfterResponse = DefaultMaxAfterResponse
+	}
+	// Every observation (Metrics but OnConnect and OnDisconnect, the frame
+	// and decision observers, the log records) is delivered by one
+	// goroutine of the library from a bounded queue: neither the
+	// connection's goroutines nor the supervisor wait for application code
+	// to observe; what does not fit is dropped and counted, and the next
+	// delivery says so.
+	q := obsq.New()
+	var appLog *slog.Logger // the application's own, for the delivering goroutine
+	log := slog.New(slog.DiscardHandler)
+	if o.logger != nil {
+		appLog = o.logger.With("component", "ocpp.client", "station_id", id)
+		log = obsq.Logger(q, o.logger)
 	}
 	log = log.With("component", "ocpp.client")
+	q.OnDrop = func(n uint64) {
+		if appLog != nil {
+			appLog.Warn("observations dropped: an observation callback or the log handler is slower than what is observed", "count", n)
+		}
+	}
+	q.OnPanic = func(what string, v any, stack []byte) {
+		if appLog != nil {
+			appLog.Error("observation callback panicked; recovered", "callback", what, "panic", obsq.PanicText(v), "stack", string(stack))
+		}
+	}
 	o.logger = log // the engine's entries carry the component too
-	// Observations that panic are recovered where they are called: they
-	// cannot change what the client does next (internal/hooks).
-	o.metrics = hooks.Metrics(o.metrics, log)
-	o.frameObserver = hooks.FrameObserver(o.frameObserver, log)
-	o.decisionObserver = hooks.DecisionObserver(o.decisionObserver, log)
+	// OnConnect and OnDisconnect are reported in order with the state
+	// changes, by the delivery of the state changes; a panic is recovered
+	// where it is called (internal/hooks).
+	stateMetrics := hooks.Metrics(o.metrics, log)
+	o.metrics = obsq.Metrics(q, o.metrics)
+	o.frameObserver = obsq.FrameObserver(q, o.frameObserver)
+	o.decisionObserver = obsq.DecisionObserver(q, o.decisionObserver)
 	if d, ok := o.handlers[ocpp.V21]; ok {
 		hooks.CheckSendDispatcher(d, log)
 	}
 	c := &Client{url: rawURL, id: id, o: o, log: log.With("station_id", id), header: http.Header{},
-		closeCh: make(chan struct{}), changed: make(chan struct{}), doneCh: make(chan struct{})}
+		closeCh: make(chan struct{}), changed: make(chan struct{}), doneCh: make(chan struct{}),
+		obs: q, stateMetrics: stateMetrics, after: engine.NewLimit(o.maxAfterResponse, o.maxAfterResponse),
+		decisions: engine.NewLimit(maxDecisions, maxDecisions)}
 	for _, h := range o.headers {
 		if err := checkHeader(h[0], h[1]); err != nil {
 			return nil, err
@@ -326,15 +377,15 @@ func (c *Client) State() ocpp.State {
 
 // Done returns a channel that is closed when the client has ended: Close
 // or Shutdown has closed it, and the connection's reader, writer, pinger
-// and dispatcher have returned, and the supervisor that redials. It is
-// closed when the call of Close that closes returns, or, when that call
-// ran while a handler was running (from a handler, for one), once that
-// handler and the goroutines behind it have returned. Functions registered
-// with ocpp.AfterResponse are not waited for, and neither is a state
-// handler or connection metric running on another goroutine
-// (WithStateHandler). A lost connection does not
-// close it: the client can connect again, by itself with WithReconnect;
-// State and Err say how it stands.
+// and dispatcher have returned, the dispatcher with the handler it runs,
+// and the supervisor that redials, with the dial it runs. It is closed
+// when the call of Close that closes returns, or later, by the last of
+// those to return: no goroutine of the library waits for them. Functions
+// registered with ocpp.AfterResponse are not waited for, and neither is a
+// state handler, a connection metric or another observation
+// (WithStateHandler, WithMetrics). A lost connection does not close it:
+// the client can connect again, by itself with WithReconnect; State and
+// Err say how it stands.
 func (c *Client) Done() <-chan struct{} { return c.doneCh }
 
 // Err returns the error of the client's last state change, as
@@ -429,6 +480,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.attachLocked(ep, v)
 	done := make(chan struct{})
 	c.superDone = done
+	c.superRunning = true
 	// The supervisor outlives Connect: it keeps the values of ctx but not
 	// its cancellation or deadline.
 	go c.supervise(context.WithoutCancel(ctx), ep, done)
@@ -560,19 +612,40 @@ func (c *Client) dial(ctx context.Context) (*engine.Endpoint, ocpp.Version, erro
 		FrameObserver:      c.o.frameObserver,
 		Authorizer:         c.o.authorizer,
 		DecisionObserver:   c.o.decisionObserver,
+		DecisionBudget:     c.decisions.For(""),
+		DecisionTimeouts:   &c.decisionTimeouts,
+		AfterBudget:        c.after.For(""),
+		OnDone:             c.endpointDone,
 	})
+	// Counted until its OnDone, attached or not: every endpoint dialed is
+	// started, by attachLocked or by the Close that discards it.
+	c.mu.Lock()
+	c.liveEndpoints++
+	c.mu.Unlock()
 	return ep, v, nil
 }
 
 // supervise waits for the connection to end and, with WithReconnect,
 // redials until a connection opens or the client is closed.
+//
+// No application code runs on it: its observations are queued, and the
+// state changes are delivered from another goroutine (deliverAsync). Close
+// waits for it unless it dials (dialing).
 func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan struct{}) {
-	defer close(done)
+	defer func() {
+		close(done)
+		c.mu.Lock()
+		c.superRunning = false
+		c.maybeDoneLocked()
+		c.mu.Unlock()
+	}()
 	for {
 		select {
 		case <-ep.Done():
 		case <-c.closeCh:
-			<-ep.Done()
+			// Close has closed the connection; a handler that still runs
+			// is not waited for (Done is closed after it, by endpointDone).
+			<-ep.IODone()
 			return
 		}
 		// While the state handler does not return, the changes it has not
@@ -605,14 +678,22 @@ func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan 
 				return
 			}
 			c.o.metrics.OnReconnectAttempt(c.info(0), attempt)
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			c.dialing = true
+			c.mu.Unlock()
 			ctx, cancel := c.untilClosed(base)
 			next, v, err := c.dial(ctx)
 			cancel()
 			c.mu.Lock()
+			c.dialing = false
 			if c.closed {
 				c.mu.Unlock()
 				if next != nil {
-					_ = next.Close()
+					_ = next.Close() // never started: bounded by the closing handshake
 				}
 				return
 			}
@@ -786,10 +867,10 @@ func (c *Client) handOff() {
 func (c *Client) report(ev event) {
 	switch ev.kind {
 	case eventConnect:
-		c.o.metrics.OnConnect(ev.info)
+		c.stateMetrics.OnConnect(ev.info)
 		hooks.Call(c.log, "logger", func() { c.log.Info("connected", "ocpp_version", ev.info.Version.String()) })
 	case eventDisconnect:
-		c.o.metrics.OnDisconnect(ev.info, ev.err)
+		c.stateMetrics.OnDisconnect(ev.info, ev.err)
 	default:
 		if h := c.o.stateHandler; h != nil {
 			hooks.Call(c.log, "state handler", func() { h(ev.state, ev.err) })
@@ -852,17 +933,17 @@ func (c *Client) Send(ctx context.Context, action string, req any) error {
 //
 // Close is safe to call more than once and from multiple goroutines. The
 // call that closes returns once the connection is closed and its reader,
-// writer, pinger and dispatcher have returned, and the supervisor that
-// redials. Called while a handler runs, and so from a handler, it returns
-// without waiting for that handler, for the dispatcher that runs it, and
-// for the supervisor, which ends after them. It does not wait for
-// functions registered with ocpp.AfterResponse, which may call it. Every
-// other call, during or after that one, returns nil at once and does
-// nothing. Done is closed once everything the closing call waits for, or
-// would wait for outside a handler, has returned. Close reports Closed to
-// the state handler on its own goroutine unless the handler is running,
-// from Close's caller or another goroutine: then Closed is reported after
-// that call, and Close does not wait for it.
+// writer and pinger have returned (within the bound of the closing
+// handshake), and the supervisor that redials, unless it is dialing: a
+// dial runs the application's transport and TLS callbacks, and is not
+// waited for. It does not wait for application code: a handler that is
+// running, and so the dispatcher that runs it (Close may be called from
+// a handler), functions registered with ocpp.AfterResponse, the state
+// handler and the observations. Every other call, during or after that
+// one, returns nil at once and does nothing. Done is closed once
+// everything has returned. Close reports Closed to the state handler from
+// a goroutine of the library, after the changes before it, and does not
+// wait for it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -871,15 +952,13 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	close(c.closeCh)
-	ep, done := c.ep, c.superDone
+	ep, done, dialing := c.ep, c.superDone, c.dialing
 	c.ep = nil
 	c.mu.Unlock()
-	inHandler := false
 	if ep != nil {
-		inHandler = ep.HandlerRunning()
 		_ = ep.Close()
 	}
-	if done != nil && !inHandler {
+	if done != nil && !dialing {
 		<-done
 	}
 	c.mu.Lock()
@@ -887,23 +966,29 @@ func (c *Client) Close() error {
 		c.recordLocked(event{kind: eventDisconnect, info: ep.Info()})
 	}
 	c.setStateLocked(ocpp.Closed, nil)
+	c.closeReturned = true
+	c.maybeDoneLocked()
 	c.mu.Unlock()
-	// Done does not wait for the state handler: it is closed also when a
-	// state handler ends this goroutine with runtime.Goexit.
-	defer func() {
-		if done != nil && inHandler {
-			// The supervisor ends after the handler that is running, and the
-			// dispatcher with it.
-			go func() {
-				<-done
-				close(c.doneCh)
-			}()
-		} else {
-			close(c.doneCh)
-		}
-	}()
-	c.flush()
+	c.deliverAsync()
 	return nil
+}
+
+// endpointDone is the OnDone of every connection: its dispatcher has
+// returned, with the handler it ran.
+func (c *Client) endpointDone() {
+	c.mu.Lock()
+	c.liveEndpoints--
+	c.maybeDoneLocked()
+	c.mu.Unlock()
+}
+
+// maybeDoneLocked closes Done when Close has returned and the supervisor
+// and every connection's dispatcher too. c.mu is held.
+func (c *Client) maybeDoneLocked() {
+	if c.closeReturned && !c.superRunning && c.liveEndpoints == 0 && !c.doneClosed {
+		c.doneClosed = true
+		close(c.doneCh)
+	}
 }
 
 // HandshakeError is the HTTP status with which the CSMS refused the

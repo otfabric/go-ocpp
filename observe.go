@@ -115,26 +115,31 @@ type CallInfo struct {
 type Interceptor func(ctx context.Context, info CallInfo, next func(context.Context) error) error
 
 // FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It
-// runs synchronously on the connection's reader or writer, so it must not
-// block, and it must not retain or modify frame, which is borrowed for the
-// call. It must not call Close. One that panics is recovered and logged,
-// and the connection goes on; one that calls runtime.Goexit ends the
-// reader or writer it runs on, and the connection is closed as lost, with
-// an error wrapping ErrHandlerPanic.
+// is called with a copy of the frame, which it owns, on a goroutine of the
+// client or server that delivers the observations from a bounded queue, in
+// order, one at a time: never on a connection's goroutines, so one that is
+// slow or blocks holds up no connection. What does not fit the queue is
+// dropped and counted (the client's and server's Stats), and the next
+// delivery logs how many, at Warn. One that panics is recovered and
+// logged; one that calls runtime.Goexit ends only the delivering
+// goroutine, and another goes on.
 type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 
-// Metrics receives events for metrics. Callbacks are synchronous and must
-// be safe for concurrent use and must not block. They run on the goroutine
-// where the event happens: the connection's reader or dispatcher, the
-// goroutine of a Call, Send, Connect or Close, the client's supervisor, or
-// the HTTP request of a station's handshake. The client's OnConnect and
-// OnDisconnect are reported like its state changes, without its lock and in
-// order with them (client.WithStateHandler). They must not call Close. A
-// callback that panics is recovered and logged with its stack, and what the
-// library was doing goes on as if it had returned: a callback cannot change
-// an outcome. One that calls runtime.Goexit on a connection's goroutine
-// closes that connection as lost (ErrHandlerPanic); on another goroutine it
-// ends that goroutine, as Go does.
+// Metrics receives events for metrics. The callbacks are called on a
+// goroutine of the client or server that delivers the observations from a
+// bounded queue, in the order they happened, one at a time: never on the
+// goroutine where the event happens (a connection's reader, writer, pinger
+// or dispatcher, the goroutine of a Call, Send or Close, the client's
+// supervisor, the HTTP request of a station's handshake, the accept loop),
+// so a callback that is slow or blocks holds up none of them. What does
+// not fit the queue is dropped and counted (the client's and server's
+// Stats), and the next delivery logs how many, at Warn. The exception is
+// the client's OnConnect and OnDisconnect, which are reported like its
+// state changes, without its lock and in order with them
+// (client.WithStateHandler). A callback that panics is recovered and
+// logged with its stack: a callback cannot change an outcome. One that
+// calls runtime.Goexit ends only the goroutine it runs on, and another
+// goes on with the next.
 //
 // Every callback gets the station identity in ConnInfo. Whether it becomes
 // a metric label is the implementation's choice; labelling by station gives

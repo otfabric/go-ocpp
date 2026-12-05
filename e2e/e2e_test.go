@@ -364,10 +364,9 @@ func TestReconnect(t *testing.T) {
 	if c.State() != ocpp.Closed {
 		t.Errorf("state after Close: %v", c.State())
 	}
+	// Closed is reported from a goroutine of the library.
 	want := "[Connecting Connected Disconnected Connecting Connected Closed]"
-	if log.String() != want {
-		t.Errorf("states %s, want %s", log, want)
-	}
+	eventually(t, "the states "+want, func() bool { return log.String() == want })
 }
 
 type reconnectMetrics struct {

@@ -71,6 +71,17 @@ func (c *Client) Version() ocpp.Version // negotiated; zero before the first con
 func (c *Client) State() ocpp.State
 func (c *Client) Done() <-chan struct{} // closed once the client is closed and its goroutines have returned
 func (c *Client) Err() error            // the error of the last state change; ocpp.ErrClosed once closed
+func (c *Client) Stats() Stats          // the client's own counts; calls no application code
+
+type Stats struct {
+    ObservationsDropped                 uint64 // observations the bounded queue could not hold
+    AfterResponseRunning                int
+    AfterResponseRefused                uint64 // AfterResponse returned false (WithMaxAfterResponse)
+    DecisionsRunning                    int    // the message authorizer's, abandoned ones included (at most 16)
+    DecisionsRefused, DecisionsTimedOut uint64 // refused without asking; not decided in time
+}
+
+const DefaultMaxAfterResponse = 64
 
 func DefaultReconnect() Reconnect // 5 s + up to 10 s, doubled up to 5 times
 type Reconnect struct{ WaitMinimum, RandomRange time.Duration; RepeatTimes int }
@@ -88,10 +99,10 @@ const (
 | `Connect` | Dials once: TCP, TLS, the WebSocket handshake with the offered subprotocols. Returns nil when the connection is open. It does not retry; `WithReconnect` redials only after an open connection is lost. On a connected client it does nothing; while another `Connect` or a redial is in progress it waits for that one (until ctx ends) and returns its outcome. `Close` ends a `Connect` in progress with `ErrClosed`. A redirect from `wss://` to `ws://` is refused (the `*HandshakeError` carries the redirect's status); other redirects are followed as the HTTP client's policy allows. |
 | `Call` | Sends a CALL and waits for its result. Calls from many goroutines are sent one at a time (one outstanding CALL per direction); up to `WithMaxQueuedCalls` wait, more get `ErrBusy`. Fails at once with `ErrNotConnected` while disconnected: nothing is queued. The typed call functions (`ocpp201.BootNotification(ctx, c, …)`) use it. |
 | `Send` | OCPP 2.1 SEND: queued and returned at once, never answered, does not wait for the CALL slot. `ErrUnsupportedVersion` on other versions. |
-| `Close` | Closes now: pending calls fail with `ErrClosed`, frames still queued or being written are dropped, reconnection stops. Final: a closed client does not connect again (make a new one, as a restarting station would). Safe to call more than once and from multiple goroutines: every call returns nil, and the one that closes returns once the connection's reader, writer, pinger and dispatcher and the redialling supervisor have returned. From a handler it does not wait for that handler (nor for the dispatcher and the supervisor behind it); it never waits for functions registered with `ocpp.AfterResponse`. |
+| `Close` | Closes now: pending calls fail with `ErrClosed`, frames still queued or being written are dropped, reconnection stops. Final: a closed client does not connect again (make a new one, as a restarting station would). Safe to call more than once and from multiple goroutines: every call returns nil, and the one that closes returns once the connection's reader, writer and pinger have returned (within the bound of the closing handshake) and the redialling supervisor too, unless it is dialing (the dial runs the application's transport and TLS callbacks). It never waits for application code: a handler that runs (from a handler or not), functions registered with `ocpp.AfterResponse`, the state handler (`Closed` is reported from a goroutine of the library), the observations. |
 | `Shutdown` | Graceful close: new calls fail with `ErrClosed` and CALLs from the CSMS that have not started are no longer dispatched; it waits until what is in flight is done (calls already made have their answers, handlers that have started have answered, every queued frame, SENDs and answers included, is written), then `Close`. Returns `ctx.Err()` if ctx ends first (closed anyway). Called from a handler it waits for that handler, so until ctx ends: from a handler, use `Close`, or `Shutdown` in `ocpp.AfterResponse` (a station that accepts a Reset and restarts). |
 | `SetReconnect` | Changes the back-off from the next attempt on, for a CSMS that sets the RetryBackOff variables (2.x OCPPCommCtrlr); nil stops reconnecting after the next loss. |
-| `Done` | Closed when the client has ended: `Close` or `Shutdown` has closed it and the connection's reader, writer, pinger and dispatcher and the redialling supervisor have returned. It is closed when the `Close` that closes returns; when that `Close` ran while a handler was running (from a handler, for one), once that handler and the goroutines behind it have returned. Not for functions registered with `ocpp.AfterResponse`. A lost connection does not close it: the client can connect again. |
+| `Done` | Closed when the client has ended: `Close` or `Shutdown` has closed it and the connection's reader, writer, pinger and dispatcher (with the handler it runs) and the redialling supervisor (with the dial it runs) have returned: when the `Close` that closes returns, or later, by the last of them to return; no goroutine of the library waits for them. Not for functions registered with `ocpp.AfterResponse`, the state handler or the observations. A lost connection does not close it: the client can connect again. |
 | `Err` | The error of the last state change (the state handler is given each change's error): nil before the first `Connect` and while connecting or connected; while `Disconnected`, an error wrapping `ocpp.ErrConnectionLost` (and an `*ocpp.CloseError` when the CSMS sent a close frame) or the failed `Connect`'s error (wrapping `ocpp.ErrConnectFailed`); `ocpp.ErrClosed` from the moment `Close` sets `Closed`, and so after `Done` is closed. It does not take the client's lock: the state handler may call it. |
 
 ## Options
@@ -107,22 +118,23 @@ const (
 | `WithInsecureTransport()` | off | Allow `ws://` |
 | `WithCompression()` | off | Offer RFC 7692 compression (2.x CSMSs must support it); `ConnInfo.Compression` says whether the CSMS accepted it |
 | `WithReconnect(Reconnect{…})` | off | Redial after a lost connection with the back-off of 2.x Part 4 §5.4; see `DefaultReconnect()` |
-| `WithStateHandler(f)` | none | Called on every state change with its cause, after the change and without the client's lock, in order, one call at a time: on the goroutine that made the change (`Connect`, `Close`) unless a call is running, or on a goroutine of the library for the supervisor's changes. `State` and `Err` are current, possibly later than the change reported. May call `Call`, `Send`, `SetReconnect`, `Connect` (`ErrBusy` while a `Connect` reports Connecting) and `Close`. At most 16 changes wait while it blocks; then `Connect` fails with `ErrBusy`. A panic is recovered and logged; a `runtime.Goexit` ends only its goroutine |
+| `WithStateHandler(f)` | none | Called on every state change with its cause, after the change and without the client's lock, in order, one call at a time: on the goroutine of `Connect` unless a call is running, or on a goroutine of the library for the supervisor's changes and `Closed`. `State` and `Err` are current, possibly later than the change reported. May call `Call`, `Send`, `SetReconnect`, `Connect` (`ErrBusy` while a `Connect` reports Connecting) and `Close`. At most 16 changes wait while it blocks; then `Connect` fails with `ErrBusy`. A panic is recovered and logged; a `runtime.Goexit` ends only its goroutine |
 | `WithHandshakeTimeout(d)` | 30 s | Dial, TLS and WebSocket handshakes |
 | `WithResponseTimeout(d)` | 30 s | Wait for a CALL's response (2.x: MessageTimeout of OCPPCommCtrlr) |
 | `WithWriteTimeout(d)` | 10 s | Writing one message; then the connection is lost |
-| `WithPingInterval(d)` | off | WebSocket ping every `d`; no pong within `d` loses the connection (WebSocketPingInterval). A ping is not counted while reading waits for room in the incoming queue (16 messages behind a slow handler or the rate limit) |
+| `WithPingInterval(d)` | off | WebSocket ping every `d`; no pong within `d` loses the connection (WebSocketPingInterval). A ping is not counted while reading waits for room in the incoming queue (16 messages behind a slow handler or the rate limit; reading does not wait while a CALL of the client awaits its answer) |
 | `WithMaxQueuedCalls(n)` | 64 | Calls waiting for the outgoing slot before `ErrBusy` |
 | `WithMaxMessageSize(n)` | 64 KiB | Largest message accepted, after decompression; larger closes with 1009 |
 | `WithMaxBadMessages(n)` | off | Close with 1008 after `n` malformed frames |
-| `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of the CSMS's CALLs and SENDs a second; the rest wait, and once 16 are queued reading waits too. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
-| `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.client` |
-| `WithMetrics(m)` | none | `ocpp.Metrics`; a method that panics is recovered and logged |
+| `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of the CSMS's CALLs and SENDs a second; the rest wait, and once 16 are queued reading waits too, unless a CALL of the client awaits its answer: then reading goes on, and up to 256 messages (or 16 times the message size limit) more are queued; a CSMS that sends more meanwhile has the connection closed with 1008. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
+| `WithMaxAfterResponse(n)` | 64 (`DefaultMaxAfterResponse`) | Functions registered with `ocpp.AfterResponse` running at once; past it `AfterResponse` returns false and the function does not run |
+| `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.client`. Its handler is called from the bounded queue of observations (see `WithMetrics`) |
+| `WithMetrics(m)` | none | `ocpp.Metrics`. `OnConnect` and `OnDisconnect` are reported in order with the state changes (as `WithStateHandler`); the others are called on a goroutine of the client from a bounded queue of observations (1024 entries, 4 MiB), never on the connection's goroutines or the supervisor; what does not fit is dropped and counted (`Stats().ObservationsDropped`), and the next delivery logs how many at Warn. A method that panics is recovered and logged |
 | `WithCallInterceptor(i)` | none | Wraps every outgoing CALL and SEND (tracing); not a decision point |
 | `WithHandlerInterceptor(i)` | none | Wraps every incoming CALL and SEND, on the connection's dispatcher goroutine; recovered like a handler when it does not return normally (`InternalError`, `ErrHandlerPanic`) |
-| `WithFrameObserver(f)` | none | Sees every frame, raw and borrowed; must not block or keep the slice. A panic is recovered and logged; a `runtime.Goexit` closes the connection as lost |
+| `WithFrameObserver(f)` | none | Sees a copy of every frame, from the bounded queue of observations (see `WithMetrics`). A panic is recovered and logged |
 | `WithMessageAuthorizer(a)` | none (every message goes on) | Decision point for every CALL and SEND of the CSMS, before its handler, and of the station, before it is sent ([API.md](API.md#decision-points)); nil makes `New` fail |
-| `WithDecisionObserver(f)` | none | Receives every decision of the message authorizer (`ocpp.Decision`); recovered when it panics |
+| `WithDecisionObserver(f)` | none | Receives every decision of the message authorizer (`ocpp.Decision`), from the bounded queue of observations (see `WithMetrics`); recovered when it panics |
 
 ## States and reconnection
 

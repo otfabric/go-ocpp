@@ -89,7 +89,7 @@ The state handler, `Metrics.OnConnect` and `OnDisconnect` and the
 "connected" log line run after the client's lock is released, in order,
 through a delivery token. `e2e/statehandler_test.go` covers them with the
 rows of otfabric/engineering's callback regression evidence that apply;
-the full C1-C12 matrix of the other callbacks is not yet listed here.
+the other callbacks are in [the matrix below](#application-callbacks-c1-c12).
 
 | Row | Test | What it shows |
 |---|---|---|
@@ -117,6 +117,43 @@ callbacks of the `tls.Config` run counted and with a deadline
 | C5 | `TestTLSHandshakeBudget` | at `WithMaxStations` handshakes in progress the next connection is closed at once; every refusal is reported, also while the report blocks |
 | C4 | `TestShutdownEndsTLSHandshakes`, `TestAuthenticatorNotAskedAfterShutdown` | `Shutdown` ends the handshakes in progress and their callbacks' contexts, and does not wait for a callback that ignores it; after `Shutdown` began the `Authenticator` is not asked |
 | C11 | `TestTLSHandshakeDeadlineClosesTheConnection` | the deadline closes the connection while `GetCertificate` ignores it; the callback keeps its place until it returns, and the place is free after |
+
+### Application callbacks (C1-C12)
+
+Every application callback runs where the library can bound it
+(otfabric/engineering concurrency.md, CONC-R01/R02): observations (Metrics,
+the frame and decision observers, log records) are delivered from one
+bounded queue per client or server, dropped and counted when it is full;
+the message authorizer is waited for at most the response timeout, within
+a counted budget; `AfterResponse` functions are counted; a session whose
+application code still runs after it ended is counted (`Stats().Lingering`);
+`Close` and `Shutdown` wait for no application code. The tests of
+`e2e/isolation_test.go`, `e2e/teardown_test.go`, `e2e/stats_test.go`,
+`internal/engine/inbox_test.go`, `internal/engine/overflow_test.go` and
+`internal/obsq` cover the rows. C9 (a store that commits and fails) does
+not apply: the library keeps no store.
+
+| Row | Callback | Test | What it shows |
+|---|---|---|---|
+| C1 | frame observer, Metrics, log handler shared by all stations | `TestSharedSinkFilledByOneStationStallsAnother`, `TestSharedSlogHandlerBlockedByOneStation`, `TestObserverBlockedForOneStationOnly` | a sink blocked by one station's observations delays no other station's calls, connect or end |
+| C1 | `OnProtocolError`, log handler on a connection's reader | `TestProtocolErrorMetricDoesNotDelayResponses`, `TestReaderLogDoesNotDelayResponses` | the response to the server's own CALL is read while the observation of a malformed or unexpected frame blocks |
+| C1 | log handler on the accept loop (`ErrorLog`) | `TestAcceptErrorLogDoesNotStopAccepting`, `TestOneStationsLogDoesNotStopAccepting` | a temporary accept error is logged off the accept loop: a blocked handler, also one blocked by one station's record, does not stop accepting |
+| C1, C5 | message authorizer | `TestAuthorizerStallIsPerStationAndFailsClosed`, `TestAuthorizerDeadlineRefuses`, `TestClientAuthorizerDeadlineRefuses`, `TestIncomingAuthorizerHasDeadline` | a blocked decision stalls only its station, is refused at the response timeout (`DecisionTimedOut`, counted), and holds the station's share: the next message is refused at once without asking |
+| C1 | handler calling the peer | `internal/engine` `TestResponseReadBehindFullIncomingQueue` | a response that arrives behind a full incoming queue is read and delivered, not reported as a timeout |
+| C2, C3 | handlers, state handler | `internal/engine` `TestCallFromHandler`, `TestStateHandlerCallsTheClient` | the documented results; no deadlock |
+| C4 | frame observer, state handler, supervisor's Metrics, dial transport, onDisconnect | `TestFrameObserverDoesNotHoldSessionClose`, `TestStateHandlerDoesNotHoldClientClose`, `TestReconnectMetricDoesNotHoldClientClose`, `TestClientCloseDoesNotWaitForDial`, `TestShutdownFromOnDisconnectReturns`, `TestSessionCloseFromHandler`, `TestClientCloseFromHandler` | `Close` and `Shutdown` return without waiting for the callback, also when called from it |
+| C5 | `AfterResponse` | `TestServerAfterResponseBounded`, `TestClientAfterResponseBounded`, `TestMaxAfterResponse` | at most the budget runs (the server's an eighth per station); past it `AfterResponse` returns false, counted |
+| C5 | Metrics on refusals and failed TLS handshakes | `TestRefusalReportsBounded`, `TestFailedHandshakeReportsBounded` | a blocked `OnConnectFailed` holds no request or handshake goroutine per refusal |
+| C5, C8 | observations | `TestObservationsDroppedAndAnnounced`; `internal/obsq` `TestPostDropsAndAnnounces`, `TestPostBoundedInBytes` | a full queue drops and counts without waiting; the next delivery announces the gap |
+| C6 | incoming queue while a CALL awaits its answer | `internal/engine` `TestIncomingOverflowWhileAwaitingClosesConnection`, `TestIncomingOverflowBoundedInBytes` | the reader's overflow is bounded in messages and bytes; past it the connection is closed with 1008 |
+| C6 | message authorizer, repeated timeouts | `TestClientAuthorizerDeadlineRefuses` | abandoned decisions stay at most 16; the next are refused at once |
+| C7 | message authorizer | `TestAuthorizerStallIsPerStationAndFailsClosed`, `internal/engine` `TestAuthorizerLateDecision` | a decision pending at the end of its connection is refused at once (`DecisionEnded`); a late allow authorizes nothing |
+| C8 | Metrics and frame observer during a session's end | `TestEndReportedWhileSharedSinkBlocked` | with the shared sink full, the session is removed, onDisconnect runs, and the station connects again |
+| C8, C10 | observation that panics or calls `runtime.Goexit` | `TestObservationPanicLogged`; `internal/obsq` `TestPanicRecovered`, `TestGoexitContinues` | recovered and logged; the next observation is delivered |
+| C10 | handler, state handler, session handler, `AfterResponse` | `internal/engine` `TestDispatcherGoexitAndPanic`, `TestAfterResponseGoexit`; `TestStateHandlerGoexit`, `TestSessionHandlerGoexit` | no lock left held; the connection goes on |
+| C11 | handler, onConnect | `TestShutdownLeavesOnlyTheAbandonedHandler`, `TestBlockedHandlerDoesNotKeepSessionRegistered`, `TestBlockedOnConnectDoesNotKeepSessionRegistered` | `Shutdown` returns at its bound with only the abandoned callback's goroutine left; the ended session is removed, so the station reconnects under `RejectNew` |
+| C11 | handler | `TestLingeringSessionCounts`, `TestReplacedSessionLingers`, `TestClientDoneAfterAbandonedHandler` | the abandoned callback is counted against `WithMaxStations` until it returns, then released; the client's `Done` closes when it returns, with no library goroutine waiting |
+| C12 | none configured | `TestRequestPathAllocationBudgetUnset` | the request path allocates no more than v0.5.0 |
 
 ## Ownership
 

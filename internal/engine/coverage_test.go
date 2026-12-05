@@ -203,7 +203,7 @@ func TestCloseWhileRateLimited(t *testing.T) {
 	// The first CALL is answered; the second is off the queue and waits
 	// for the limiter, about 1000 s.
 	eventually(t, "the second CALL to wait for the limiter", func() bool {
-		return e.handling.Load() == 1 && e.active.Load() == 0 && len(e.incoming) == 0
+		return e.handling.Load() == 1 && e.active.Load() == 0 && e.queued() == 0
 	})
 	_ = e.Close()
 	if n := handled.Load(); n != 1 {

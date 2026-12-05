@@ -7,14 +7,20 @@ nothing is logged or measured unless the application asks.
 ## Logging
 
 `client.WithLogger(*slog.Logger)` and `server.WithLogger(*slog.Logger)`.
-Without them the library is silent.
+Without them the library is silent. The records are handed to the
+handler from the bounded queue of observations ([Delivery](#delivery)): the
+handler's `Enabled`, `WithAttrs`, `WithGroup` and `Handle`, and the
+`LogValue`, `String` and `Error` methods of what is logged, run on the
+delivering goroutine, never on the goroutine that logs; a handler that
+blocks holds up only that delivery. The server's `http.Server` logs
+through it too (`ErrorLog`, its accept loop included).
 
 | Level | What |
 |---|---|
 | Debug | Each call done or handled, with its duration; connections closed locally; a ping that is not counted because reading waits for the incoming queue |
 | Debug | A message the message authorizer allowed |
 | Info | Listening, connected, disconnected, session replaced, connection lost; CALLERRORs a handler chose to send; a message the message authorizer refused (with `outcome` and `error`) |
-| Warn | Connect failures; refused connections; malformed frames; unexpected responses; a missing pong; too many malformed frames |
+| Warn | Connect failures; refused connections; malformed frames; unexpected responses; a missing pong; too many malformed frames; too many messages queued while a response is awaited (closed with 1008); a message refused because the message authorizer did not decide in time; observations dropped (`count`) |
 | Error | Handler errors and panics (answered with `InternalError`; a panic with its `panic` value and `stack`); handler error codes the version does not define; a panic in the server's onConnect session handler (the session goes on) |
 | Error | A handler interceptor, or a function registered with `ocpp.AfterResponse`, that does not return normally: recovered, and logged with the recovered value, the `stack`, and the `action` and `message_id` of the CALL (the connection goes on) |
 | Error | A message authorizer or an `Authenticator` that does not return normally (refused); a handler that calls `runtime.Goexit`; an observation callback that panicked (`callback`, `panic`, `stack`; recovered); a callback that ended a connection's reader, writer or pinger with `runtime.Goexit` (`goroutine`; the connection is closed) |
@@ -22,7 +28,7 @@ Without them the library is silent.
 Attributes: `component` (`ocpp.client` or `ocpp.server`, on every entry),
 `station_id`, `ocpp_version`, `session_id`, `message_id`, `action`,
 `direction`, `duration`, `error`, `error_code`, `remote`, `status`, `addr`,
-`panic`, `stack`, `outcome`, `callback`, `goroutine`. The client's entries
+`panic`, `stack`, `outcome`, `callback`, `goroutine`, `count`. The client's entries
 of a connection carry its `session_id` too.
 
 A handler panic is also reported to `Metrics.OnCallHandled` with an error
@@ -36,17 +42,18 @@ checks that a password used for Basic authentication appears in no log line.
 
 ## Metrics
 
-`WithMetrics(ocpp.Metrics)`. Callbacks are synchronous, on the goroutine
-where the event happens (a connection's reader or dispatcher, the goroutine
-of a `Call`, `Connect` or `Close`, the client's supervisor, the HTTP request
-of a handshake). They must be safe for
-concurrent use, must not block and must not call `Close`. A method that
-panics is recovered, logged at Error with its stack, and changes nothing
-the library was doing; one that calls `runtime.Goexit` on a connection's
-reader, writer or pinger closes that connection as lost
-(`ErrHandlerPanic`). Embed
-`ocpp.NopMetrics` so that an implementation keeps compiling when callbacks
-are added.
+`WithMetrics(ocpp.Metrics)`. Callbacks are called on a goroutine of the
+client or server that delivers the observations from a bounded queue, in
+the order they happened, one at a time (see [Delivery](#delivery)); never
+on the goroutine where the event happens (a connection's reader, writer,
+pinger or dispatcher, the goroutine of a `Call`, `Send` or `Close`, the
+client's supervisor, the HTTP request of a handshake, the accept loop). The
+client's `OnConnect` and `OnDisconnect` are the exception: they are
+reported in order with its state changes, like the state handler. A method
+that panics is recovered, logged at Error with its stack, and changes
+nothing the library was doing; one that calls `runtime.Goexit` ends only
+the goroutine it runs on. Embed `ocpp.NopMetrics` so that an
+implementation keeps compiling when callbacks are added.
 
 | Callback | When |
 |---|---|
@@ -105,15 +112,27 @@ same connection.
   connection and is reported by `OnDisconnect`).
 - An observation cannot change an outcome: metrics, frame observers and
   decision observers are called after the library decided, and one that
-  panics is recovered and logged. They run synchronously: one that blocks
-  delays the goroutine it runs on.
+  panics is recovered and logged. None runs on the goroutine that
+  observed: one that blocks delays only the delivery of the next
+  observations.
 - Configured means active, unset costs nothing: each is called for every
   event of its kind once set, and nothing is wrapped, copied or allocated
   for it when unset (`TestRequestPathAllocationBudgetUnset` holds the
   request path to the allocations of v0.5.0).
-- Delivery: synchronous and in order per goroutine, at most once, never
-  queued or dropped by the library; a fact is not reported when the
-  process dies before it.
+- <a id="delivery"></a>Delivery: the metrics callbacks (but the client's
+  `OnConnect` and `OnDisconnect`), the frame observer, the decision
+  observer and the log records go into one bounded queue per client or
+  server (1024 entries, 4 MiB, frames and records copied), and one
+  goroutine of the library delivers it, in order, at most once; it exists
+  only while there is something to deliver. What does not fit is dropped
+  and counted (`Stats().ObservationsDropped` of the client and the
+  server), and before the next delivery the library logs at Warn
+  "observations dropped" with the count, through the application's own
+  handler. A fact is not reported when the process dies before it. The
+  counts in `Stats()` (sessions, lingering sessions, dropped
+  observations, `AfterResponse` functions and message decisions running,
+  refused and timed out) are kept by the library and call no application
+  code.
 - A dispatcher wrapped in an application type must forward
   `DispatchSend` (implement `ocpp.SendDispatcher`), or the 2.1 SENDs it
   should handle are dropped: logged at Warn ("SEND not processed") and
@@ -149,10 +168,9 @@ from it has the cardinality the peer chooses (see Metrics).
 ## Frames
 
 `WithFrameObserver(func(info, dir, frame))` sees every frame sent and
-received, as raw JSON, on the connection's reader or writer goroutine. It is
-meant for tracing tools such as ocppctl. It must not block or retain the
-slice, which is borrowed for the call. A panic is recovered and logged; a
-`runtime.Goexit` closes the connection as lost.
+received, as raw JSON: a copy, which it owns, delivered from the bounded
+queue of observations ([Delivery](#delivery)). It is meant for tracing tools
+such as ocppctl. A panic is recovered and logged.
 
 ## Connection state
 
@@ -160,8 +178,9 @@ slice, which is borrowed for the call. A panic is recovered and logged; a
 Disconnected (with the cause) and Closed. It is called after the change,
 without the client's lock, in order and one call at a time, with the
 client's `OnConnect` and `OnDisconnect` and its "connected" log line: on
-the goroutine of `Connect` or `Close` unless a call is running, and on a
-goroutine of the library for the supervisor's changes. It may call the
+the goroutine of `Connect` unless a call is running, and on a goroutine of
+the library for the supervisor's changes and for `Closed` (`Close` does not
+wait for it). It may call the
 client, `Close` included. A panic is recovered and logged; a
 `runtime.Goexit` ends only the goroutine it runs on, and the next changes
 are reported from another one. While it blocks, at most 16 changes wait.
@@ -169,5 +188,7 @@ Without a handler, `Client.State` and `Client.Err` give the
 current state and the error of the last change, and `Client.Done` is
 closed once the client is closed. `server.WithSessionHandler` reports
 sessions starting and ending, on the goroutine of the station's HTTP
-request; an onConnect that does not return normally is recovered and
-logged, and the session goes on.
+request, onDisconnect after onConnect has returned and the connection has
+closed; the session is removed, and `OnDisconnect` observed, when its
+connection closes, without waiting for them. An onConnect that does not
+return normally is recovered and logged, and the session goes on.

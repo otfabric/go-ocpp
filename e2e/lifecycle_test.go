@@ -130,9 +130,8 @@ func TestClientCloseTwiceAndConcurrently(t *testing.T) {
 		if err := c.Send(context.Background(), "NotifyPeriodicEventStream", nil); !errors.Is(err, ocpp.ErrClosed) {
 			t.Fatalf("round %d: Send after Close: %v, want ErrClosed", round, err)
 		}
-		if got := states.String(); got != "[Connecting Connected Closed]" {
-			t.Fatalf("round %d: states %s, want one Closed after Connected", round, got)
-		}
+		// Closed is reported from a goroutine of the library.
+		eventually(t, "one Closed after Connected", func() bool { return states.String() == "[Connecting Connected Closed]" })
 		if n := m.disconnects.Load(); n != 1 {
 			t.Fatalf("round %d: OnDisconnect called %d times, want once", round, n)
 		}
@@ -153,9 +152,10 @@ func TestClientCloseBeforeConnect(t *testing.T) {
 	if err := c.Connect(context.Background()); !errors.Is(err, ocpp.ErrClosed) {
 		t.Fatalf("Connect after Close: %v, want ErrClosed", err)
 	}
-	if got := states.String(); got != "[Closed]" || c.State() != ocpp.Closed {
-		t.Fatalf("states %s, state %s", got, c.State())
+	if c.State() != ocpp.Closed {
+		t.Fatalf("state %s", c.State())
 	}
+	eventually(t, "Closed to be reported", func() bool { return states.String() == "[Closed]" })
 	ended(t, c)
 }
 

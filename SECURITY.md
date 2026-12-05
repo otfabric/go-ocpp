@@ -89,11 +89,18 @@ Implemented in the client and server (Phase 2); see
   (message authorizers, handlers, handler interceptors, functions
   registered with `ocpp.AfterResponse`) is recovered when it does not
   return normally (a panic, or `runtime.Goexit`) and logged with its stack;
-  the connection goes on, and so do the other sessions. An observation
-  (metrics, frame observer, decision observer, state handler) that panics
-  is recovered and changes nothing; a `runtime.Goexit` in one on a
-  connection's reader, writer or pinger closes that connection
-  ([API.md](API.md#concurrency)).
+  the connection goes on, and so do the other sessions. It is bounded and
+  counted: an incoming message's decision is waited for at most the
+  response timeout, within a budget per station; `AfterResponse` functions
+  within `WithMaxAfterResponse`; a session whose application code still
+  runs after it ended counts against `WithMaxStations`.
+- No application code runs on a connection's reader, writer or pinger, on
+  the accept loop, on the refusal of a connection or on `Shutdown`'s path:
+  observations (metrics, frame observer, decision observer, log records)
+  are delivered from a bounded queue by a goroutine of the library, and
+  dropped and counted when it is full, so that one sink shared by every
+  station cannot let one station's traffic stall another, the accepting
+  of connections or `Shutdown` ([API.md](API.md#concurrency)).
 - Hardening tests cover slow handshakes, station floods, oversized
   messages, compression bombs, call floods, slow readers, half-open links
   and TLS refusals (expired, foreign-CA and missing client certificates,
@@ -127,9 +134,19 @@ For both:
   that allows after the event that ends it refuses
   (`ocpp.ErrDecisionEnded`, `DecisionEnded`): for the authenticator the
   end of the station's request or the start of `Shutdown`, for the
-  message authorizer the end of the connection. `Drain` and `Shutdown` of a
-  session do not end a pending message decision: what was received before
-  the drain is decided and handled.
+  message authorizer the end of the connection, which refuses a pending
+  decision at once. `Drain` and `Shutdown` of a session do not end a
+  pending message decision: what was received before the drain is decided
+  and handled, the SENDs received before the end of the connection
+  included, which are still delivered, and still decided, after it.
+- Bounded in time: the message authorizer's decision about an incoming
+  message is waited for at most the response timeout and then refused
+  (`DecisionTimedOut`, counted in `Stats().DecisionsTimedOut`); the
+  abandoned callback holds a unit of a budget (the server's
+  `WithMaxStations`, an eighth per station; the client's 16) until it
+  returns, and with none free a message is refused at once without asking
+  (`Stats().DecisionsRefused`). The `Authenticator` has the handshake
+  timeout.
 - Before the effect, on every path: an incoming message is decided before
   its handler on every version and for every action, including the 2.1
   SENDs and actions without a handler; an outgoing one before it is

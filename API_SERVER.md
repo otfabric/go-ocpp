@@ -59,6 +59,16 @@ func (s *Server) Close() error
 func (s *Server) Station(id string) (*Session, bool) // registered just after the handshake: see WithSessionHandler
 func (s *Server) Stations() []*Session
 func (s *Server) Versions() []ocpp.Version
+func (s *Server) Stats() Stats // the server's own counts; calls no application code
+
+type Stats struct {
+    Sessions, Lingering                    int    // registered; ended with application code still running
+    ObservationsDropped                    uint64 // observations the bounded queue could not hold
+    AfterResponseRunning                   int
+    AfterResponseRefused                   uint64 // AfterResponse returned false (WithMaxAfterResponse)
+    DecisionsRunning                       int    // the message authorizer's, abandoned ones included
+    DecisionsRefused, DecisionsTimedOut    uint64 // refused without asking; not decided in time
+}
 
 type ReplacePolicy uint8 // ReplaceExisting (default), RejectNew
 
@@ -68,6 +78,7 @@ const (
     DefaultMaxQueuedCalls   = 64
     DefaultMaxMessageSize   = 64 << 10
     DefaultMaxStations      = 10000
+    DefaultMaxAfterResponse = 1024
 )
 ```
 
@@ -128,8 +139,11 @@ func (s *Session) Compression() bool         // permessage-deflate negotiated (t
   they call on the session then fails.
 - `Close` is safe to call more than once and from multiple goroutines:
   every call returns nil, once the connection is closed and the reader,
-  writer and pinger have returned, and the dispatcher too unless a handler
-  is running (from a handler, `Close` does not wait for that handler).
+  writer and pinger have returned (within the bound of the closing
+  handshake), and the dispatcher too unless a handler is running: `Close`
+  does not wait for a handler, from a handler or not. The session is
+  removed, and its end reported, when its connection has closed, also
+  while a handler of it still runs.
 
 ## The connection handshake
 
@@ -252,24 +266,25 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
 | `WithAuthenticator(a)` | required, or `WithoutAuthentication()` | Decides before the upgrade |
 | `WithoutAuthentication()` | — | Accepts every identity: closed networks and tests only |
 | `WithTLS(cfg)` | none | TLS for `ListenAndServe` and `Serve` (profiles 2 and 3; `ClientAuth`, `ClientCAs` for 3), with handshakes counted and bounded in time; a mounted `Server`'s TLS is the application's |
-| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request. An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on, and is removed and reported when it ends; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
+| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request, onDisconnect after onConnect has returned and the connection has closed. Neither holds up the server: the session is removed, and its end observed, when its connection closes, and `Shutdown` does not wait for them; a session whose onConnect or onDisconnect still runs after it ended counts against `WithMaxStations` (`Stats().Lingering`). An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
 | `WithReplacePolicy(p)` | `ReplaceExisting` | Or `RejectNew` (HTTP 409) |
-| `WithMaxStations(n)` | 10 000 | Simultaneous sessions, and requests waiting for the `Authenticator` (an eighth per source); then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed |
+| `WithMaxStations(n)` | 10 000 | Simultaneous sessions, lingering ones included (ended, application code still running), and requests waiting for the `Authenticator` (an eighth per source); then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed. Also the message authorizer's decisions in progress on incoming messages (an eighth per station); past it a message is refused at once (`DecisionTimedOut`) |
+| `WithMaxAfterResponse(n)` | 1024 (`DefaultMaxAfterResponse`) | Functions registered with `ocpp.AfterResponse` running at once, an eighth per station; past it `AfterResponse` returns false and the function does not run |
 | `WithOriginPatterns(p...)` | none | Hosts besides the server's own that a browser's Origin may name |
 | `WithHandshakeTimeout(d)` | 10 s | The `Authenticator`'s context; the TLS handshake, reading the request headers, and an idle connection that was not upgraded (own listener only) |
 | `WithResponseTimeout(d)` | 30 s | Wait for a station's response |
 | `WithWriteTimeout(d)` | 10 s | Writing one message to a station; then its connection is lost |
-| `WithPingInterval(d)` | off | WebSocket ping to every station every `d`; no pong within `d` loses the connection. A ping is not counted while reading waits for room in the station's incoming queue (16 messages behind a slow handler or the rate limit) |
+| `WithPingInterval(d)` | off | WebSocket ping to every station every `d`; no pong within `d` loses the connection. A ping is not counted while reading waits for room in the station's incoming queue (16 messages behind a slow handler or the rate limit; reading does not wait while a CALL of the server awaits its answer) |
 | `WithMaxQueuedCalls(n)` | 64 | Calls per session waiting for the outgoing slot before `ErrBusy` |
 | `WithMaxMessageSize(n)` | 64 KiB | Largest message accepted, after decompression; larger closes with 1009 |
 | `WithMaxBadMessages(n)` | off | Close a station's connection with 1008 after `n` malformed frames |
-| `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of a station's CALLs and SENDs a second; the rest wait (none is refused), and once 16 are queued reading waits too. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
-| `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.server` |
-| `WithMetrics(m)` | none | `ocpp.Metrics`; a method that panics is recovered and logged |
+| `WithIncomingRateLimit(perSecond, burst)` | off | Dispatch at most this many of a station's CALLs and SENDs a second; the rest wait (none is refused), and once 16 are queued reading waits too, unless a CALL of the server awaits its answer: then reading goes on, and up to 256 messages (or 16 times the message size limit) more are queued; a station that sends more meanwhile has its connection closed with 1008. `perSecond` must be finite and not negative, or `New` returns `ErrInvalidOption` |
+| `WithLogger(l)` | silent | `*slog.Logger`; entries carry `component=ocpp.server`. Its handler is called from the bounded queue of observations (see `WithMetrics`), the `http.Server`'s `ErrorLog` included |
+| `WithMetrics(m)` | none | `ocpp.Metrics`, called on a goroutine of the server from a bounded queue of observations (1024 entries, 4 MiB), never on a connection's goroutines, the accept loop or an HTTP request's; what does not fit is dropped and counted (`Stats().ObservationsDropped`), and the next delivery logs how many at Warn. A method that panics is recovered and logged |
 | `WithCallInterceptor(i)`, `WithHandlerInterceptor(i)` | none | Wrap outgoing and incoming calls (tracing); not decision points. A handler interceptor runs on the session's dispatcher goroutine and is recovered like a handler when it does not return normally (`InternalError`, `ErrHandlerPanic`) |
-| `WithFrameObserver(f)` | none | Sees every frame of every station, raw and borrowed; must not block or keep the slice. A panic is recovered and logged; a `runtime.Goexit` closes that station's connection as lost |
+| `WithFrameObserver(f)` | none | Sees a copy of every frame of every station, from the bounded queue of observations (see `WithMetrics`). A panic is recovered and logged |
 | `WithMessageAuthorizer(a)` | none (every message goes on) | Decision point for every CALL and SEND of a station, before its handler, and of the server, before it is sent ([API.md](API.md#decision-points)); nil makes `New` fail |
-| `WithDecisionObserver(f)` | none | Receives every decision of the `Authenticator` and the message authorizer (`ocpp.Decision`); recovered when it panics |
+| `WithDecisionObserver(f)` | none | Receives every decision of the `Authenticator` and the message authorizer (`ocpp.Decision`), from the bounded queue of observations (see `WithMetrics`); recovered when it panics |
 
 ## Shutdown
 
@@ -277,17 +292,24 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   drains every session: new CALLs and SENDs to stations fail with
   `ocpp.ErrClosed`, CALLs from stations that have not started are no longer
   dispatched (nor are malformed ones answered), SENDs from stations are
-  still delivered but do not hold the drain, and what is in flight (a CALL awaiting its answer, a handler
-  that started before the drain, a frame queued or being written) is finished or ctx
-  ends. It then closes every session with status 1001 (going away) and
-  waits until they have ended or ctx ends. `ListenAndServe` and `Serve` then return
-  `ocpp.ErrClosed`.
+  still delivered but do not hold the drain, and what is in flight (a CALL
+  awaiting its answer, a handler that started before the drain, a frame
+  queued or being written) is finished, ctx ends, or the response timeout
+  passes. It then closes every session with status 1001 (going away) and
+  waits until their connections have closed (within the bound of the
+  closing handshake) or ctx ends. It does not wait for application code:
+  a handler still running, onConnect and onDisconnect (which may call
+  `Shutdown` themselves), the observations. What still runs is counted
+  (`Stats().Lingering`), and no goroutine of the library waits for it.
+  `ListenAndServe` and `Serve` then return `ocpp.ErrClosed`.
 - `Close` closes at once, without waiting: frames still queued or being
-  written are dropped, and it returns before the sessions have ended (each
-  session's `Done` says when; `Shutdown` waits for all). It is safe to call
-  more than once and from multiple goroutines, and returns nil.
-- `Session.Shutdown(ctx)` is the same for one session: it drains it, then
-  closes it like `Session.Close`.
+  written are dropped, and it returns before the connections have closed
+  (each session's `Done` says when its goroutines have returned). It is
+  safe to call more than once and from multiple goroutines, and returns
+  nil.
+- `Session.Shutdown(ctx)` is the same for one session: it drains it
+  (within ctx and the response timeout), then closes it like
+  `Session.Close`.
 - Calls in flight on a closed session fail with `ocpp.ErrClosed`.
 
 ## Scaling out

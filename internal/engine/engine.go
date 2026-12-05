@@ -91,10 +91,50 @@ type Config struct {
 	Authorizer ocpp.MessageAuthorizer
 	// DecisionObserver gets every decision of Authorizer. Nil: none.
 	DecisionObserver ocpp.DecisionObserver
+	// DecisionBudget bounds the decisions of Authorizer on incoming CALLs
+	// and SENDs that run at once, abandoned ones included (authorize.go).
+	// Nil: no bound but the one decision per connection a dispatcher waits
+	// for.
+	DecisionBudget Budget
+	// DecisionTimeouts, when set, counts the incoming messages refused
+	// because the authorizer did not decide within ResponseTimeout.
+	DecisionTimeouts *atomic.Uint64
+	// AfterBudget bounds the functions registered with ocpp.AfterResponse
+	// that run at once, abandoned ones included. Nil: no bound.
+	AfterBudget Budget
+	// OnIOEnd, when set, is called once the reader, the writer and the
+	// pinger have returned, and OnDone once the dispatcher has too, each on
+	// the goroutine that returned last. They are the owner's, not the
+	// application's: they must not block.
+	OnIOEnd, OnDone func()
 	// NewMessageID returns a message ID of at most 36 characters, unique on
 	// the connection. Nil: a random UUID.
 	NewMessageID func() string
 }
+
+// Budget is a counted budget of execution: Acquire takes a unit, or reports
+// false at once when none is free; Release gives one back. A unit stays
+// taken while the application code it was taken for runs, also after the
+// endpoint has ended.
+type Budget interface {
+	Acquire() bool
+	Release()
+}
+
+// Bounds of the incoming queue.
+const (
+	// incomingQueue is how many incoming CALLs and SENDs wait for the
+	// dispatcher before the reader stops reading (enqueue).
+	incomingQueue = 16
+	// maxOverflow is how many more the reader keeps while an outgoing CALL
+	// awaits its response, so that it can read that response; past it, or
+	// past maxOverflowFrames frames of the size limit, the peer is over
+	// any bound OCPP lets it reach and the connection is closed (1008).
+	maxOverflow       = 256
+	maxOverflowFrames = 16
+	// defaultFrameSize stands for the size limit when there is none.
+	defaultFrameSize = 1 << 20
+)
 
 // Endpoint is one OCPP-J RPC endpoint over one connection. It is safe for
 // concurrent use.
@@ -111,6 +151,11 @@ type Endpoint struct {
 
 	mu      sync.Mutex
 	pending *pendingCall
+	// awaiting is set while pending is (an outgoing CALL awaits its
+	// response), for the reader; wake tells a reader that waits for room
+	// in the incoming queue that a CALL now awaits its response.
+	awaiting atomic.Bool
+	wake     chan struct{}
 
 	// unwritten counts the frames queued on results, calls and sends and not yet
 	// written: a frame the writer has taken off its queue is still being written.
@@ -126,18 +171,31 @@ type Endpoint struct {
 	active   atomic.Int64
 	draining atomic.Bool
 
-	results  chan []byte      // CALLRESULT and CALLERROR frames to write
-	calls    chan outCall     // CALL frames to write
-	sends    chan []byte      // SEND frames to write (2.1); they do not wait for the CALL slot
-	incoming chan ocppj.Frame // CALLs to dispatch
+	results chan []byte  // CALLRESULT and CALLERROR frames to write
+	calls   chan outCall // CALL frames to write
+	sends   chan []byte  // SEND frames to write (2.1); they do not wait for the CALL slot
+
+	// The incoming CALLs and SENDs to dispatch, in order, and the size of
+	// their payloads (enqueue, next).
+	inMu    sync.Mutex
+	inQ     []ocppj.Frame
+	inBytes int
+	inReady chan struct{} // a frame was queued
+	inRoom  chan struct{} // a frame was taken
 
 	startOnce    sync.Once
 	shutdownOnce sync.Once
 	cause        error         // why the endpoint ended; set before ctx is cancelled
 	ioDone       chan struct{} // closed when the reader, the writer and the pinger have exited
 	done         chan struct{} // closed when the dispatcher has exited too (see Done)
+	ioLive, live atomic.Int64  // goroutines of ioDone, and of done, not yet returned
 	inHandler    atomic.Bool
-	badMessages  atomic.Int64
+	// lateApp is closed when the dispatcher starts application code after
+	// the endpoint ended (a SEND delivered after the end), so that Close
+	// does not wait for it.
+	lateApp     chan struct{}
+	lateAppOnce sync.Once
+	badMessages atomic.Int64
 	// readerWaits is odd while the reader waits for room in the incoming
 	// queue, and changes each time that wait starts or ends (enqueue).
 	readerWaits atomic.Int64
@@ -199,19 +257,22 @@ func New(conn transport.Conn, cfg Config) *Endpoint {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Endpoint{
-		limiter:  lim,
-		cfg:      cfg,
-		conn:     conn,
-		log:      log,
-		ctx:      ctx,
-		cancel:   cancel,
-		slot:     make(chan struct{}, 1),
-		results:  make(chan []byte, 8),
-		calls:    make(chan outCall, 1),
-		sends:    make(chan []byte, 16),
-		incoming: make(chan ocppj.Frame, 16),
-		ioDone:   make(chan struct{}),
-		done:     make(chan struct{}),
+		limiter: lim,
+		cfg:     cfg,
+		conn:    conn,
+		log:     log,
+		ctx:     ctx,
+		cancel:  cancel,
+		slot:    make(chan struct{}, 1),
+		wake:    make(chan struct{}, 1),
+		results: make(chan []byte, 8),
+		calls:   make(chan outCall, 1),
+		sends:   make(chan []byte, 16),
+		inReady: make(chan struct{}, 1),
+		inRoom:  make(chan struct{}, 1),
+		ioDone:  make(chan struct{}),
+		done:    make(chan struct{}),
+		lateApp: make(chan struct{}),
 	}
 	return e
 }
@@ -219,23 +280,49 @@ func New(conn transport.Conn, cfg Config) *Endpoint {
 // Start starts the endpoint's goroutines. Calling it again does nothing.
 func (e *Endpoint) Start() {
 	e.startOnce.Do(func() {
-		var io sync.WaitGroup
-		io.Add(2)
-		go func() { defer io.Done(); e.guarded("reader", e.readLoop) }()
-		go func() { defer io.Done(); e.guarded("writer", e.writeLoop) }()
+		// No goroutine waits for the others: the last of the I/O goroutines
+		// to return closes ioDone, and the last of all closes done, so that
+		// nothing of the library waits for a handler that does not return.
+		nio := int64(2)
 		if e.cfg.PingInterval > 0 {
-			io.Go(func() { e.guarded("pinger", e.pingLoop) })
+			nio++
 		}
-		dispatched := make(chan struct{})
-		go e.runDispatcher(dispatched)
-		go func() {
-			io.Wait()
-			close(e.ioDone)
-			<-dispatched
-			close(e.done)
-		}()
+		e.ioLive.Store(nio)
+		e.live.Store(nio + 1)
+		go func() { defer e.ioExit(); e.guarded("reader", e.readLoop) }()
+		go func() { defer e.ioExit(); e.guarded("writer", e.writeLoop) }()
+		if e.cfg.PingInterval > 0 {
+			go func() { defer e.ioExit(); e.guarded("pinger", e.pingLoop) }()
+		}
+		go e.runDispatcher()
 	})
 }
+
+// ioExit is the end of one of the I/O goroutines.
+func (e *Endpoint) ioExit() {
+	if e.ioLive.Add(-1) == 0 {
+		if f := e.cfg.OnIOEnd; f != nil {
+			f() // before ioDone: what waits for IODone sees its effect
+		}
+		close(e.ioDone)
+	}
+	e.exit()
+}
+
+// exit is the end of one of the endpoint's goroutines.
+func (e *Endpoint) exit() {
+	if e.live.Add(-1) == 0 {
+		close(e.done)
+		if f := e.cfg.OnDone; f != nil {
+			f()
+		}
+	}
+}
+
+// IODone is closed when the endpoint has shut down and its reader, writer
+// and pinger have returned: the connection is closed. The dispatcher may
+// still run a handler (Done).
+func (e *Endpoint) IODone() <-chan struct{} { return e.ioDone }
 
 // Info returns the connection's ConnInfo (Config.Info).
 func (e *Endpoint) Info() ocpp.ConnInfo { return e.cfg.Info }
@@ -265,21 +352,28 @@ func (e *Endpoint) Err() error {
 }
 
 // Close closes the connection with a normal closure at once: frames still
-// queued or being written are dropped (Shutdown waits for them). It returns once the
-// connection is closed and the reader, the writer and the pinger have
-// returned, and, unless a handler is running, the dispatcher as well; Done
-// reports when the dispatcher has returned too. Like Done, it does not wait
-// for functions registered with ocpp.AfterResponse, which may call it.
+// queued or being written are dropped (Shutdown waits for them). It returns
+// once the connection is closed and the reader, the writer and the pinger
+// have returned (within the bound of the closing handshake), and the
+// dispatcher as well unless it runs application code: a handler that is
+// running, or a SEND delivered after the end. Done reports when the
+// dispatcher has returned too. Like Done, it does not wait for functions
+// registered with ocpp.AfterResponse, which may call it. No application code
+// runs on the goroutines Close waits for: it may be called from any
+// callback.
 //
 // Close is safe to call more than once and from multiple goroutines: every
-// call returns nil, after the same wait. Close must not be called from a
-// FrameObserver.
+// call returns nil, after the same wait.
 func (e *Endpoint) Close() error {
 	e.shutdown(ocpp.ErrClosed, transport.StatusNormal, "")
 	e.Start() // so that Done is closed for an endpoint that never started
 	<-e.ioDone
-	if !e.inHandler.Load() {
-		<-e.done
+	if e.inHandler.Load() {
+		return nil
+	}
+	select {
+	case <-e.done:
+	case <-e.lateApp:
 	}
 	return nil
 }
@@ -371,20 +465,20 @@ func (e *Endpoint) guarded(name string, loop func()) {
 	returned = true
 }
 
-// runDispatcher runs the dispatcher and closes dispatched when it returns.
-// When application code on it ends the goroutine (runtime.Goexit in a
-// handler, the handler interceptor or the authorizer), the message has
-// been answered and reported by deferred code (dispatch, handle,
-// handleSend), and a new goroutine goes on with the next message: the
-// connection goes on, as after a panic.
-func (e *Endpoint) runDispatcher(dispatched chan struct{}) {
+// runDispatcher runs the dispatcher and counts its end (exit) when it
+// returns. When application code on it ends the goroutine (runtime.Goexit
+// in a handler or the handler interceptor), the message has been answered
+// and reported by deferred code (dispatch, handle, handleSend), and a new
+// goroutine goes on with the next message: the connection goes on, as
+// after a panic.
+func (e *Endpoint) runDispatcher() {
 	returned := false
 	defer func() {
 		if !returned {
-			go e.runDispatcher(dispatched)
+			go e.runDispatcher()
 			return
 		}
-		close(dispatched)
+		e.exit()
 	}()
 	e.dispatchLoop()
 	returned = true

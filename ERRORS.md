@@ -50,7 +50,8 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | `ErrNotConnected` | A client without an open connection is asked to call, including while it reconnects. Nothing is queued |
 | `ErrConnectFailed` | `Client.Connect` failed: dial, TLS, HTTP status (in the message), WebSocket handshake, or no common subprotocol (then it also wraps `ErrUnsupportedVersion`); `Client.Err` after it |
 | `ErrConnectionLost` | A call was pending or queued when the connection broke; `Session.Err` after the station went away; `Client.Err` while the client is disconnected after a lost connection |
-| `ErrTimeout` | No response to a CALL arrived within the response timeout. The error also matches `context.DeadlineExceeded`; the error of a `Call` that ended with its caller's own deadline does not match `ErrTimeout` |
+| `ErrTimeout` | No response to a CALL arrived within the response timeout. The error also matches `context.DeadlineExceeded`; the error of a `Call` that ended with its caller's own deadline does not match `ErrTimeout`. The peer may have executed the CALL ([Retries](#retries)). Also wrapped in the error of a message the message authorizer did not decide in time (`DecisionTimedOut`) |
+| `ErrBusy` (decisions) | Wrapped in the error of an incoming message refused because no unit of the message authorizer's budget was free (`DecisionTimedOut`) |
 | `ErrBusy` | The queue of calls waiting for the single outgoing slot is full |
 | `ErrWrongDirection` | A call function is used for an action the connection's role does not send |
 | `ErrUnsupportedVersion` | No common version could be negotiated; a call function of another version's package was used on the connection; `Send` on a connection that is not OCPP 2.1 |
@@ -60,7 +61,7 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | `ErrInvalidOption` | A constructor was given an invalid option, for example a rate for `WithIncomingRateLimit` that is negative or not a finite number |
 | `ErrHandlerPanic` | Application code did not return normally (a panic, or `runtime.Goexit`): reported through `Metrics.OnCallHandled` for a handler, the handler interceptor around it or the message authorizer (the CALL is answered with `InternalError`); wrapped in `Session.Err` or `Client.Err` when a callback on a connection's reader, writer or pinger called `runtime.Goexit` (the connection is closed with 1011); wrapped in `OnConnectFailed`'s error when the server's `Authenticator` failed (HTTP 500); wrapped with `ErrNotAuthorized` in the error of a `Call` or `Send` whose authorizer failed |
 | `ErrNotAuthorized` | The message authorizer refused a message: returned by `Call` and `Send` for an outgoing one (nothing is sent); in `OnCallHandled`'s error for an incoming CALL (answered with `SecurityError`, or the code of the `*CallError` the authorizer returned); the authorizer's error, or `ErrDecisionEnded`, is wrapped next to it. `Decision.Err` is the authorizer's own error |
-| `ErrDecisionEnded` | A decision point allowed after the event that ends its decision: the connection ended while the message authorizer decided an incoming message, or the station's request ended or `Shutdown` began while the server's `Authenticator` ran (HTTP 503). The decision is refused; its observer gets `DecisionEnded` |
+| `ErrDecisionEnded` | A decision ended by the event that ends it: the connection ended while the message authorizer decided an incoming message (refused at once, and so is a later allow), or the station's request ended or `Shutdown` began while the server's `Authenticator` ran and it then allowed (HTTP 503). The decision is refused; its observer gets `DecisionEnded` |
 
 Package `server` adds:
 
@@ -248,7 +249,10 @@ BootNotification answered with `Rejected` and an Authorize answered with
 - Every `Call` has a response timeout (default 30 s). When it expires,
   `Call` returns `ErrTimeout` and the next CALL may be sent. That error
   matches `context.DeadlineExceeded` too, so code that treats every passed
-  deadline alike sees it.
+  deadline alike sees it. A response that arrived is never reported as a
+  timeout: the connection is read while a CALL awaits its response, also
+  when the incoming queue is full (up to 256 messages more; a peer that
+  sends more is closed with 1008).
 - When `ctx` ends first, `Call` returns `ctx.Err()` at once: for a deadline
   of the caller's, `context.DeadlineExceeded`, which does not match
   `ErrTimeout`. If the CALL was
@@ -265,3 +269,12 @@ The library retries nothing. A client with `WithReconnect` redials, but
 requests that were pending when the connection broke fail with
 `ErrConnectionLost`, and resending them is the application's decision. Many
 OCPP requests are not idempotent.
+
+`ErrTimeout`, `ErrConnectionLost` and the caller's own deadline say that no
+response arrived, not that the peer did not act: the CALL may have been
+executed. Retry only what is idempotent (a status query such as
+`GetVariables`, a `TriggerMessage`), or what carries an identity the peer
+deduplicates (a transaction ID, a request ID that the peer answers the
+same way twice). For the rest (a `RemoteStartTransaction`, a
+`SetChargingProfile` with a new ID, a `Reset`), reconcile first: read the
+peer's state, then decide.

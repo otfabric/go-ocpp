@@ -379,12 +379,13 @@ func TestHostileStateHandlerReadsClient(t *testing.T) {
 		t.Fatal("Connect deadlocked in the state handler") // c is left open: Close would hang too
 	}
 	_ = c.Close()
-	mu.Lock()
-	defer mu.Unlock()
+	// Closed is reported from a goroutine of the library.
 	want := "[Connecting=Connecting/Version(0) Connected=Connected/1.6 Closed=Closed/1.6]"
-	if got := fmt.Sprint(seen); got != want {
-		t.Errorf("seen %s, want %s", got, want)
-	}
+	eventually(t, "the states "+want, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return fmt.Sprint(seen) == want
+	})
 }
 
 // hostileEcho is a raw CSMS that accepts ocpp1.6 and answers every CALL
@@ -444,7 +445,13 @@ func TestHostileAcceptThenDrop(t *testing.T) {
 			t.Errorf("redial %d after %v, before WaitMinimum %v", i, d, wait)
 		}
 	}
-	// Every transition is a change, in the documented order.
+	// Every transition is a change, in the documented order; Closed is
+	// reported from a goroutine of the library.
+	eventually(t, "Closed to be reported", func() bool {
+		log.mu.Lock()
+		defer log.mu.Unlock()
+		return len(log.states) > 0 && log.states[len(log.states)-1] == ocpp.Closed
+	})
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	for i := 1; i < len(log.states); i++ {
@@ -814,9 +821,8 @@ func TestHostileSetReconnectNilWhileRedialling(t *testing.T) {
 	})
 	_ = c.Close()
 	// Not redialled: Connecting would come between Disconnected and Closed.
-	if got, want := log.String(), "[Connecting Connected Disconnected Connecting Connected Disconnected Closed]"; got != want {
-		t.Errorf("states %s, want %s", got, want)
-	}
+	want := "[Connecting Connected Disconnected Connecting Connected Disconnected Closed]"
+	eventually(t, "the states "+want, func() bool { return log.String() == want })
 }
 
 // A CSMS that answers the client's close frame with a frame it never

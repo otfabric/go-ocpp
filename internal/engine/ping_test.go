@@ -42,13 +42,13 @@ func TestPingWhileReaderWaitsForRoom(t *testing.T) {
 		}
 	}
 	// One CALL in the handler, the queue full, and one more with the reader.
-	n := cap(e.incoming) + 2
+	n := incomingQueue + 2
 	for i := range n {
 		conn.reads <- []byte(fmt.Sprintf(`[2,"%d","Heartbeat",{}]`, i))
 	}
 	eventually(t, "the reader to wait for room in the queue", func() bool {
 		up("while the queue fills")
-		return len(conn.reads) == 0 && len(e.incoming) == cap(e.incoming) && e.readerWaits.Load()%2 == 1
+		return len(conn.reads) == 0 && e.queued() == incomingQueue && e.readerWaits.Load()%2 == 1
 	})
 	// Ten pings while the reader waits: none of them can be answered.
 	sent := conn.pings.Load()
