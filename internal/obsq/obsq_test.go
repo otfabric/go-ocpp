@@ -413,6 +413,13 @@ func TestReservedForSecurityFacts(t *testing.T) {
 	if q.PostAs(Refusal("10.0.0.1", "identity"), "over", 0, func() {}) {
 		t.Fatal("a refusal report took a reserved place")
 	}
+	// The security lane's consumer blocked as well, so that what is posted
+	// stays queued.
+	securityRelease, securityEntered := make(chan struct{}), make(chan struct{})
+	if !q.PostAs(Security(), "security block", 0, func() { close(securityEntered); <-securityRelease }) {
+		t.Fatal("a security fact refused with the reserved places free")
+	}
+	<-securityEntered
 	var delivered atomic.Int64
 	for i := range Reserved {
 		if !q.PostAs(Security(), "security", 0, func() { delivered.Add(1) }) {
@@ -426,6 +433,7 @@ func TestReservedForSecurityFacts(t *testing.T) {
 		t.Fatalf("Dropped %d, want 3", q.Dropped())
 	}
 	close(release)
+	close(securityRelease)
 	eventually(t, "the queue to drain", q.Idle)
 	if delivered.Load() != Reserved {
 		t.Fatalf("%d of %d security facts delivered", delivered.Load(), Reserved)
