@@ -30,15 +30,6 @@ unchanged.
 
 ## Changes
 
-### Security
-
-- [GHSA-wfm2-h5ch-8ph7](https://github.com/otfabric/go-ocpp/security/advisories/GHSA-wfm2-h5ch-8ph7)
-  (CWE-770, affected v0.1.0 to v0.7.1) is fixed: resource use in the
-  server's reporting of refused connections and failed handshakes, in its
-  delivery of observations and in the functions registered with
-  `ocpp.AfterResponse` is bounded and counted. It completes the fix of
-  GHSA-vhgf-h95f-9v25. Upgrade to v0.8.0.
-
 ### Breaking
 
 `ocpp.DecisionOutcome` gains a value, and the client and server gain
@@ -106,6 +97,9 @@ Neither switches over `DecisionOutcome`.
 
 ### Fixed
 
+- Resource use in the server's reporting of refused connections and
+  failed handshakes, in its delivery of observations and in the functions
+  registered with `ocpp.AfterResponse` is bounded and counted.
 - A response that arrives behind a full incoming queue is read and
   delivered: it is no longer reported as `ErrTimeout`.
 - The `http.Server` of `ListenAndServe` and `Serve` logs through the
