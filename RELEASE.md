@@ -5,6 +5,49 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.8.1
+
+**Date:** 2026-12-05
+**Previous release:** v0.8.0
+
+## Summary
+
+A patch release. The end of a connection now ends the message
+authorizer's decision of a SEND dispatched while the connection drains,
+as it does for every other incoming message: the decision's context is
+cancelled and the SEND is refused at once (`DecisionEnded`). Before, that
+decision ran on until the authorizer returned or the response timeout
+passed. No API changes; no dependency changes.
+
+## Changes
+
+### Fixed
+
+- `ocpp.MessageAuthorizer`: a SEND dispatched while the connection drains
+  is decided with a context that the end of the connection cancels; a
+  decision still pending at the end is refused at once with
+  `ErrDecisionEnded`. Its handler still gets a context the end does not
+  cancel. A SEND delivered after the end is unchanged: decided with a
+  context the end does not cancel, and its decision stands.
+
+### Tests
+
+- `internal/engine`: `TestDrainSendDecisionEndsWithConnection` (fails at
+  v0.8.0: the decision's context is not cancelled at the end),
+  `TestSendAfterEndDecisionStands`.
+- TESTING.md: the C7 row lists them.
+
+### Documentation
+
+- `ocpp.MessageAuthorizer` (its context), docs/api/go-ocpp.md.
+
+## Verification
+
+- `make check`; `go test -race -count=3 ./...`.
+- gorelease against v0.8.0.
+
+---
+
 ## v0.8.0
 
 **Date:** 2026-12-05
