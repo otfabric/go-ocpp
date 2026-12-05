@@ -7,7 +7,7 @@ listed here, and COMPATIBILITY.md has the stability rules.
 
 ## v0.8.0
 
-**Date:** 2026-12-04
+**Date:** 2026-12-05
 **Previous release:** v0.7.1
 
 ## Summary
@@ -146,7 +146,12 @@ Neither switches over `DecisionOutcome`.
   `TestClientDoneAfterAbandonedHandler`.
 - `internal/engine`: `TestResponseReadBehindFullIncomingQueue`,
   `TestIncomingOverflowWhileAwaitingClosesConnection`,
-  `TestIncomingOverflowBoundedInBytes`. `internal/obsq`: the queue and
+  `TestIncomingOverflowBoundedInBytes`,
+  `TestReaderWaitingForRoomReadsResponse`,
+  `TestCallBehindRateLimitedSendDropped`,
+  `TestOutgoingAuthorizerGoexitObserved`. `server`:
+  `TestHandshakeCompletedDuringShutdown`. `client`:
+  `TestClosedBeforeRedialDoesNotDial`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
@@ -172,6 +177,7 @@ Neither switches over `DecisionOutcome`.
 ## Verification
 
 - `make check`; `go test -race -count=3 ./...`.
+- Changed-line coverage against v0.7.1: no uncovered changed statement.
 - gorelease against v0.7.1: compatible additions only; v0.8.0 is a valid
   version.
 - govulncheck: no vulnerabilities.
