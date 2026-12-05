@@ -100,6 +100,14 @@ type Server struct {
 	// calls it stopped waiting for (Stats.SessionHandlersAbandoned).
 	inHandler         map[*Session]struct{}
 	handlersAbandoned uint64
+	// connsAbandoned counts the sessions whose connection had not closed
+	// when Shutdown or Close stopped waiting for it, each session once.
+	connsAbandoned uint64
+	// closeCtx ends when Shutdown or Close begins: the Authenticator's
+	// decisions then end (authenticate), and with them the requests'
+	// wait for them.
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 
 	// obs delivers the observations (Metrics, the frame and decision
 	// observers, the log records) off the goroutines that make them.
@@ -107,7 +115,11 @@ type Server struct {
 	// after and decisions bound the AfterResponse functions and the
 	// decisions of the message authorizer on incoming messages.
 	after, decisions *engine.Limit
-	decisionTimeouts atomic.Uint64
+	// The counts of Stats that the engine, the TLS handshakes and the
+	// Authenticator's requests keep (Stats documents each).
+	decisionTimeouts, decisionsAbandoned, dispatchAbandoned, sendsDropped atomic.Uint64
+	authAbandoned, tlsAbandoned                                           atomic.Uint64
+	tlsRunning                                                            atomic.Int64
 }
 
 // New returns a Server.
@@ -189,6 +201,11 @@ func New(opts ...Option) (*Server, error) {
 			appLog.Error("observation callback panicked; recovered", "callback", what, "panic", obsq.PanicText(v), "stack", string(stack))
 		}
 	}
+	q.OnCoalesce = func(k obsq.Key, n uint64) {
+		if appLog != nil {
+			appLog.Warn("connection refusals not reported one by one: too many from one source", "source", k.Source, "reason", k.Kind, "count", n)
+		}
+	}
 	o.logger = log // the engine's entries carry the component too
 	o.metrics = obsq.Metrics(q, o.metrics)
 	o.frameObserver = obsq.FrameObserver(q, o.frameObserver)
@@ -196,8 +213,10 @@ func New(opts ...Option) (*Server, error) {
 	if d, ok := o.handlers[ocpp.V21]; ok {
 		hooks.CheckSendDispatcher(d, log)
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}, inHandler: map[*Session]struct{}{},
-		obs: q, after: engine.NewLimit(o.maxAfterResponse, shareOf(o.maxAfterResponse)), decisions: engine.NewLimit(o.maxStations, shareOf(o.maxStations))}, nil
+		obs: q, after: engine.NewLimit(o.maxAfterResponse, shareOf(o.maxAfterResponse)), decisions: engine.NewLimit(o.maxStations, shareOf(o.maxStations)),
+		closeCtx: closeCtx, closeCancel: closeCancel}, nil
 }
 
 // Versions returns the versions the server accepts, newest first.
@@ -247,7 +266,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, ok := stationID(r.URL)
 	if !ok {
 		s.refuse(w, s.log.With("remote", r.RemoteAddr), info, http.StatusNotFound, "the URL must end with the station identity",
-			fmt.Errorf("%w: the URL does not end with a station identity", ErrInvalidIdentity))
+			fmt.Errorf("%w: the URL does not end with a station identity", ErrInvalidIdentity), early(info, "identity"))
 		return
 	}
 	log := s.log.With("station_id", id, "remote", r.RemoteAddr)
@@ -260,38 +279,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// characters. What the CSMS does with another is not specified;
 		// refusing it is an implementation choice (ARCHITECTURE.md).
 		s.refuse(w, log, info, http.StatusBadRequest, "invalid station identity",
-			fmt.Errorf("%w: station identity %q is not an OCPP 2.x identity", ErrInvalidIdentity, id))
+			fmt.Errorf("%w: station identity %q is not an OCPP 2.x identity", ErrInvalidIdentity, id), early(info, "identity"))
 		return
 	}
 	// The Origin check of the upgrade, done before the authenticator runs,
 	// so that a cross-origin browser request never reaches it.
 	if err := transport.CheckOrigin(r, s.o.originPatterns); err != nil {
-		s.refuse(w, log, info, http.StatusForbidden, http.StatusText(http.StatusForbidden), fmt.Errorf("%w: %w", ErrOriginRefused, err))
+		s.refuse(w, log, info, http.StatusForbidden, http.StatusText(http.StatusForbidden), fmt.Errorf("%w: %w", ErrOriginRefused, err),
+			early(info, "origin"))
 		return
 	}
 	if s.o.auth != nil {
 		if !s.reserveDecision(w, log, info) {
 			return
 		}
-		outcome, err := s.authenticate(w, r, id, info, log)
-		switch {
-		case outcome == ocpp.DecisionFailed:
-			return // refused by authenticate
-		case outcome == ocpp.DecisionEnded:
-			s.refuse(w, log, info, http.StatusServiceUnavailable, http.StatusText(http.StatusServiceUnavailable), err)
-			return
-		case errors.Is(err, ErrUnknownStation):
-			// OCPP-J 1.6 §3.1.2, 2.x Part 4 §3.2: an identity the CSMS
-			// does not recognise SHOULD get 404.
-			s.refuse(w, log, info, http.StatusNotFound, "unknown station", fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
-			return
-		case errors.As(err, new(*StatusError)) && statusOf(err) != http.StatusUnauthorized:
-			code := statusOf(err)
-			s.refuse(w, log, info, code, http.StatusText(code), fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
-			return
-		case err != nil:
-			w.Header().Set("WWW-Authenticate", `Basic realm="OCPP", charset="UTF-8"`)
-			s.refuse(w, log, info, http.StatusUnauthorized, "unauthorized", fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
+		if res := s.authenticate(r, id, info, log); res.outcome != ocpp.DecisionAllowed {
+			if res.basic {
+				w.Header().Set("WWW-Authenticate", `Basic realm="OCPP", charset="UTF-8"`)
+			}
+			s.refuse(w, log, info, res.status, res.msg, res.refusal, obsq.Security())
 			return
 		}
 	}
@@ -313,18 +319,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case s.closing:
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusServiceUnavailable, "shutting down", ocpp.ErrClosed)
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "shutting down", ocpp.ErrClosed, obsq.Class{})
 		return
 	case existing && s.o.replace == RejectNew:
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusConflict, "station already connected", ErrAlreadyConnected)
+		s.refuse(w, log, info, http.StatusConflict, "station already connected", ErrAlreadyConnected, obsq.Class{})
 		return
 	case len(s.sessions)+s.admitting+s.lingering >= s.o.maxStations+replaces(existing):
 		// A replacement takes the place of the session it replaces, which
 		// lingers until its connection has closed; the sessions it left
 		// lingering before count.
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations", ErrStationLimit)
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations", ErrStationLimit, obsq.Class{})
 		return
 	}
 	s.admitting++
@@ -376,6 +382,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		DecisionObserver:   s.o.decisionObserver,
 		DecisionBudget:     s.decisions.For(id),
 		DecisionTimeouts:   &s.decisionTimeouts,
+		DecisionsAbandoned: &s.decisionsAbandoned,
+		SecurityContext:    obsq.WithClass(context.Background(), obsq.Security()),
+		HandlersAbandoned:  &s.dispatchAbandoned,
+		SendsDropped:       &s.sendsDropped,
 		AfterBudget:        s.after.For(id),
 		// Library code only, on the goroutine of the connection that
 		// returned last: the session is removed, and its end observed, when
@@ -416,7 +426,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.o.onDisconnect != nil {
 			s.leaveFor(sess)
 			inActive = false
-			s.disconnected(sess, sess.reported()) // and releases sess
+			s.disconnected(log, sess, sess.reported()) // and releases sess
 		} else {
 			s.leave()
 			inActive = false
@@ -477,14 +487,24 @@ func (s *Server) leaveFor(sess *Session) {
 // call has returned (also by panic or runtime.Goexit), releases the hold
 // of the call on sess with its removal from inHandler, so that a Shutdown
 // that sees no call running sees no lingering for it either.
-func (s *Server) disconnected(sess *Session, cause error) {
+//
+// One that does not return normally is logged, like onConnect: a panic is
+// recovered here, not left to the HTTP server that runs the request.
+func (s *Server) disconnected(log *slog.Logger, sess *Session, cause error) {
+	returned := false
 	defer func() {
 		s.mu.Lock()
 		delete(s.inHandler, sess)
 		s.releaseLocked(sess)
 		s.mu.Unlock()
+		if r := recover(); r != nil {
+			log.Error("session handler panic", "session_id", sess.sessionID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		} else if !returned {
+			log.Error("session handler did not return normally (runtime.Goexit)", "session_id", sess.sessionID)
+		}
 	}()
 	s.o.onDisconnect(sess, cause)
+	returned = true
 }
 
 // abandonHandlers counts the calls of the session handlers that still run
@@ -566,88 +586,185 @@ func (s *Server) releaseLocked(sess *Session) {
 	}
 }
 
+// authResult is how a decision of the Authenticator ended, and how the
+// station's request is answered when it refuses.
+type authResult struct {
+	outcome ocpp.DecisionOutcome
+	err     error  // the decision's error, as the decision observer gets it
+	status  int    // the HTTP status of the refusal
+	msg     string // its text
+	refusal error  // the refusal, as Metrics.OnConnectFailed gets it
+	basic   bool   // the refusal asks for Basic credentials (401)
+}
+
+// pendingAuth is a decision of the Authenticator that the station's
+// request waits for.
+type pendingAuth struct {
+	mu   sync.Mutex
+	res  *authResult // set when the Authenticator has returned
+	gone bool        // set when the request stopped waiting first
+}
+
 // authenticate asks the Authenticator about the station's request and
-// reports the decision. It returns how the decision ended, and the error
-// that refuses: the Authenticator's (DecisionRefused), or one wrapping
-// ocpp.ErrDecisionEnded when it allowed after its context ended (the
-// request's, or WithHandshakeTimeout after it started) or Shutdown began
-// (DecisionEnded). An Authenticator that does not return normally
-// (DecisionFailed) is refused here, with HTTP 500: a panic is recovered;
-// after runtime.Goexit the refusal is deferred code of this goroutine,
-// which then ends, and the HTTP server closes the connection. The unit of
-// reserveDecision is released when the Authenticator returns, however it
-// returns.
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, id string, info ocpp.ConnInfo, log *slog.Logger) (outcome ocpp.DecisionOutcome, err error) {
+// reports the decision to the decision observer. It returns how the
+// decision ended and, unless the station is allowed, how to refuse it.
+//
+// The Authenticator runs on a goroutine of its own, holding the unit of
+// reserveDecision until it returns, however it returns. The request waits
+// for it at most WithHandshakeTimeout, and not past the start of Shutdown
+// or Close, or the end of the request: then the station is refused with
+// HTTP 503 (DecisionTimedOut, or DecisionEnded) without waiting any more,
+// and the call is counted as abandoned (Stats.AuthenticationsAbandoned);
+// its decision, when it comes, is ignored and logged. An allow that
+// arrives as the wait ends refuses as well: a decision that came too late
+// never admits a station. An Authenticator that panics or calls
+// runtime.Goexit refuses (DecisionFailed, HTTP 500); so does a refusal
+// whose error panics or calls runtime.Goexit while the server reads it
+// (errors.Is and errors.As, for its status).
+func (s *Server) authenticate(r *http.Request, id string, info ocpp.ConnInfo, log *slog.Logger) authResult {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), s.o.handshakeTimeout)
 	defer cancel()
+	stop := context.AfterFunc(s.closeCtx, cancel)
+	defer stop()
 	user, pass, hasBasic := r.BasicAuth()
 	req := ConnectRequest{
 		StationID: id, Username: user, Password: Secret(pass), HasBasicAuth: hasBasic,
 		TLS: r.TLS, RemoteAddr: r.RemoteAddr, Request: r,
 	}
-	returned := false
-	defer func() {
-		s.releaseDecision(r.RemoteAddr)
-		if p := recover(); p != nil {
-			log.Error("authenticator did not return normally; refused", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
-			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: %v", ocpp.ErrHandlerPanic, p)
-		} else if !returned {
-			log.Error("authenticator did not return normally (runtime.Goexit); refused")
-			outcome, err = ocpp.DecisionFailed, fmt.Errorf("%w: runtime.Goexit", ocpp.ErrHandlerPanic)
-		}
-		if o := s.o.decisionObserver; o != nil {
-			o(ocpp.Decision{Info: ocpp.CallInfo{ConnInfo: info}, Outcome: outcome, Err: err, Duration: time.Since(start)})
-		}
-		if outcome == ocpp.DecisionFailed {
-			s.refuse(w, log, info, http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError),
-				fmt.Errorf("%w: %w", ErrNotAuthenticated, err))
-		}
-	}()
-	err = s.o.auth.Authenticate(ctx, req)
-	returned = true
-	// The handshake timeout passed while the authenticator ran: whatever it
-	// returned, the decision came too late (HTTP 503).
-	late := ctx.Err() != nil && r.Context().Err() == nil
+	p := &pendingAuth{}
+	decided := make(chan struct{})
+	go s.runAuthenticator(ctx, req, log, p, decided)
+	select {
+	case <-decided:
+	case <-ctx.Done():
+	}
+	p.mu.Lock()
+	got := p.res
+	if got == nil {
+		p.gone = true
+	}
+	p.mu.Unlock()
+	var res authResult
 	switch {
-	case late:
-		return ocpp.DecisionEnded, fmt.Errorf("%w: no decision within the handshake timeout: %w", ocpp.ErrDecisionEnded, ctx.Err())
-	case err != nil:
-		return ocpp.DecisionRefused, err
+	// closeCtx is read itself: the AfterFunc that cancels ctx when it ends
+	// runs on a goroutine of its own, so ctx may not have ended yet when an
+	// allow arrives after Shutdown or Close began.
+	case got != nil && (got.outcome != ocpp.DecisionAllowed || (ctx.Err() == nil && s.closeCtx.Err() == nil)):
+		res = *got
+	default:
+		if got == nil {
+			s.authAbandoned.Add(1)
+			log.Warn("authenticator did not decide in time; refused", "elapsed", time.Since(start))
+		}
+		res = s.notDecided(r)
+	}
+	if o := s.o.decisionObserver; o != nil {
+		o(ocpp.Decision{Info: ocpp.CallInfo{ConnInfo: info}, Outcome: res.outcome, Err: res.err, Duration: time.Since(start)})
+	}
+	return res
+}
+
+// notDecided is the refusal of a request whose wait for the Authenticator
+// ended before an allow that counts: the request ended, Shutdown or Close
+// began, or WithHandshakeTimeout passed.
+func (s *Server) notDecided(r *http.Request) authResult {
+	var err error
+	outcome := ocpp.DecisionEnded
+	switch {
 	case r.Context().Err() != nil:
 		// The station's request ended (it left, or the HTTP server closed
-		// its connection) while the authenticator ran.
-		return ocpp.DecisionEnded, fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, r.Context().Err())
-	case s.isClosing():
-		return ocpp.DecisionEnded, fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, ocpp.ErrClosed)
+		// its connection).
+		err = fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, r.Context().Err())
+	case s.closeCtx.Err() != nil:
+		err = fmt.Errorf("%w: %w", ocpp.ErrDecisionEnded, ocpp.ErrClosed)
+	default:
+		outcome = ocpp.DecisionTimedOut
+		err = fmt.Errorf("%w: no decision of the Authenticator within the handshake timeout (%s): %w", ocpp.ErrTimeout, s.o.handshakeTimeout,
+			context.DeadlineExceeded)
 	}
-	return ocpp.DecisionAllowed, nil
+	return authResult{outcome: outcome, err: err, status: http.StatusServiceUnavailable, msg: http.StatusText(http.StatusServiceUnavailable), refusal: err}
+}
+
+// runAuthenticator calls the Authenticator for req and records its
+// decision in p, on a goroutine of its own. The unit of reserveDecision is
+// released when it returns, however it returns.
+func (s *Server) runAuthenticator(ctx context.Context, req ConnectRequest, log *slog.Logger, p *pendingAuth, decided chan struct{}) {
+	var res authResult
+	returned := false
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error("authenticator did not return normally; refused", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			res = authFailed(fmt.Errorf("%w: %v", ocpp.ErrHandlerPanic, v))
+		} else if !returned {
+			log.Error("authenticator did not return normally (runtime.Goexit); refused")
+			res = authFailed(fmt.Errorf("%w: runtime.Goexit", ocpp.ErrHandlerPanic))
+		}
+		s.releaseDecision(req.RemoteAddr)
+		p.mu.Lock()
+		p.res = &res
+		gone := p.gone
+		p.mu.Unlock()
+		close(decided)
+		if gone {
+			log.Warn("authenticator decided after the station was refused; ignored", "outcome", res.outcome.String())
+		}
+	}()
+	res = authDecided(s.o.auth.Authenticate(ctx, req))
+	returned = true
+}
+
+// authDecided is the result of a decision the Authenticator returned. It
+// reads err, the Authenticator's, which runAuthenticator contains.
+func authDecided(err error) authResult {
+	switch {
+	case err == nil:
+		return authResult{outcome: ocpp.DecisionAllowed}
+	case errors.Is(err, ErrUnknownStation):
+		// OCPP-J 1.6 §3.1.2, 2.x Part 4 §3.2: an identity the CSMS does
+		// not recognise SHOULD get 404.
+		return authResult{outcome: ocpp.DecisionRefused, err: err, status: http.StatusNotFound, msg: "unknown station",
+			refusal: fmt.Errorf("%w: %w", ErrNotAuthenticated, err)}
+	case errors.As(err, new(*StatusError)) && statusOf(err) != http.StatusUnauthorized:
+		code := statusOf(err)
+		return authResult{outcome: ocpp.DecisionRefused, err: err, status: code, msg: http.StatusText(code),
+			refusal: fmt.Errorf("%w: %w", ErrNotAuthenticated, err)}
+	}
+	return authResult{outcome: ocpp.DecisionRefused, err: err, status: http.StatusUnauthorized, msg: "unauthorized", basic: true,
+		refusal: fmt.Errorf("%w: %w", ErrNotAuthenticated, err)}
+}
+
+// authFailed is the result of an Authenticator that did not return
+// normally: refused with HTTP 500.
+func authFailed(err error) authResult {
+	return authResult{outcome: ocpp.DecisionFailed, err: err, status: http.StatusInternalServerError,
+		msg: http.StatusText(http.StatusInternalServerError), refusal: fmt.Errorf("%w: %w", ErrNotAuthenticated, err)}
 }
 
 // reserveDecision takes one unit of the Authenticator's budget for the
 // request, or refuses it with HTTP 503 at once: when the server is closing,
 // when WithMaxStations requests already wait for the Authenticator, or when
 // the request's source (sourceOf its RemoteAddr) already has its share of
-// them (shareOf). authenticate releases the unit.
+// them (shareOf). runAuthenticator releases the unit.
 func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo) bool {
 	src := sourceOf(info.RemoteAddr)
 	s.mu.Lock()
 	switch {
 	case s.closing:
 		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusServiceUnavailable, "shutting down", ocpp.ErrClosed)
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "shutting down", ocpp.ErrClosed, early(info, "closing"))
 		return false
 	case s.deciding >= s.o.maxStations:
 		n := s.deciding
 		s.mu.Unlock()
 		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
-			fmt.Errorf("%w: %d authentications in progress", ErrStationLimit, n))
+			fmt.Errorf("%w: %d authentications in progress", ErrStationLimit, n), early(info, "busy"))
 		return false
 	case s.decidingBy[src] >= shareOf(s.o.maxStations):
 		n := s.decidingBy[src]
 		s.mu.Unlock()
 		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
-			fmt.Errorf("%w: %d authentications in progress from %s", ErrStationLimit, n, src))
+			fmt.Errorf("%w: %d authentications in progress from %s", ErrStationLimit, n, src), early(info, "busy"))
 		return false
 	}
 	s.deciding++
@@ -666,12 +783,6 @@ func (s *Server) releaseDecision(remoteAddr string) {
 		delete(s.decidingBy, src)
 	}
 	s.mu.Unlock()
-}
-
-func (s *Server) isClosing() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closing
 }
 
 // connected runs the onConnect function of WithSessionHandler. One that
@@ -699,13 +810,25 @@ func (s *Server) connected(log *slog.Logger, sess *Session, inActive *bool) {
 	returned = true
 }
 
-func (s *Server) refuse(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo, status int, msg string, err error) {
-	s.o.metrics.OnConnectFailed(info, err)
-	log.Warn("connection refused", "status", status, "error", err)
+// refuse answers a station's request with an HTTP error and reports it to
+// Metrics.OnConnectFailed and the log, as observations of class c: a
+// security fact (an authentication refused), the report of a refusal
+// before the Authenticator (early), or an ordinary one.
+func (s *Server) refuse(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo, status int, msg string, err error, c obsq.Class) {
+	obsq.ConnectFailed(s.o.metrics, c, info, err)
+	log.Log(obsq.WithClass(context.Background(), c), slog.LevelWarn, "connection refused", "status", status, "error", err)
 	// A refused station has nothing more to ask on this connection: closing
 	// it keeps a peer from holding idle connections with refused requests.
 	w.Header().Set("Connection", "close")
 	http.Error(w, msg, status)
+}
+
+// early is the class of the report of a refusal before the Authenticator,
+// for the reason kind: such reports from one source (sourceOf) and kind
+// hold at most obsq.Share places of the observation queue; past them they
+// are counted, not queued (Stats.ObservationsCoalesced).
+func early(info ocpp.ConnInfo, kind string) obsq.Class {
+	return obsq.Refusal(sourceOf(info.RemoteAddr), kind)
 }
 
 // selectVersion picks the first subprotocol the station offers that the
@@ -794,7 +917,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		cfg.NextProtos = []string{"http/1.1"}
-		ln = newTLSAcceptor(ln, cfg, s.o.handshakeTimeout, s.o.maxStations, s.log, s.o.metrics)
+		ln = newTLSAcceptor(ln, cfg, s.o.handshakeTimeout, s.o.maxStations, s.log, s.o.metrics, &s.tlsRunning, &s.tlsAbandoned)
 	}
 	// IdleTimeout: a connection that is not upgraded (a request the
 	// WebSocket handshake refused) does not stay open waiting for another.
@@ -822,7 +945,11 @@ func (s *Server) Serve(ln net.Listener) error {
 // written) is finished, or ctx ends, or the response timeout passes, after
 // which an answer would come too late. It then closes every session with
 // status 1001 (going away) and waits until their connections have closed
-// (within the bound of the closing handshake) or ctx ends.
+// (within the bound of the closing handshake) or ctx ends; a session whose
+// connection has not closed then is counted (Stats.ConnectionsAbandoned).
+// The requests that wait for the Authenticator are refused with HTTP 503
+// at once (Stats.AuthenticationsAbandoned counts the calls still running),
+// and so are the TLS handshakes in progress (Stats.TLSHandshakesAbandoned).
 //
 // It then waits for the calls of the session handlers (onConnect and
 // onDisconnect, WithSessionHandler) that run, the onDisconnect of the
@@ -832,11 +959,12 @@ func (s *Server) Serve(ln net.Listener) error {
 // (Stats.SessionHandlersAbandoned), once, and runs on. The library cannot
 // tell the call it runs in: called from a session handler, Shutdown waits
 // for that call too, and so until ctx ends or the response timeout passes,
-// and counts it; Close from a session handler returns at once.
+// and counts it; Close from a session handler does not wait for it.
 //
 // It does not wait for other application code: a handler that is still
-// running. What still runs is counted (Stats.Lingering) and no goroutine
-// of the library waits for it.
+// running when its session's connection has closed is counted
+// (Stats.HandlersAbandoned, and Stats.Lingering while it runs), and no
+// goroutine of the library waits for it.
 // The observations (Metrics, the frame and decision observers, log
 // records) queued before it returns are delivered before it returns,
 // within what remains of ctx and at most 500 ms: what is still queued then
@@ -849,7 +977,12 @@ func (s *Server) Serve(ln net.Listener) error {
 // session handler runs. Otherwise it returns an error that matches
 // ocpp.ErrClosed and ctx's error, or context.DeadlineExceeded when the
 // response timeout passed first; the server is closed either way.
-func (s *Server) Shutdown(ctx context.Context) error {
+func (s *Server) Shutdown(ctx context.Context) error { return s.shutdown(ctx, true) }
+
+// shutdown is Shutdown, and with graceful false Close: no drain, a wait
+// for the connections bounded by the closing handshake instead of ctx,
+// and none for the session handlers or the observations.
+func (s *Server) shutdown(ctx context.Context, graceful bool) error {
 	s.mu.Lock()
 	s.closing = true
 	listeners := s.listeners
@@ -858,54 +991,89 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		sessions = append(sessions, sess)
 	}
 	s.mu.Unlock()
+	s.closeCancel()
 	for _, hs := range listeners {
 		_ = hs.Close()
 	}
-	_ = drain(ctx, s.o.responseTimeout, sessions) // bounded; the sessions are closed either way
+	if graceful {
+		_ = drain(ctx, s.o.responseTimeout, sessions) // bounded; the sessions are closed either way
+	}
 	for _, sess := range sessions {
 		sess.ep.CloseWith(ocpp.ErrClosed, transport.StatusGoingAway, "shutting down")
 	}
-	err := s.await(ctx, func() bool { return s.active == 0 })
-	if err == nil {
+	wctx := ctx
+	if !graceful {
+		// The connections close within the bound of their closing
+		// handshakes; the margin is for the goroutines to return.
+		var cancel context.CancelFunc
+		wctx, cancel = context.WithTimeout(context.Background(), transport.CloseTimeout()+time.Second)
+		defer cancel()
+	}
+	err := s.await(wctx, func() bool { return s.active == 0 })
+	if err != nil {
+		s.abandonConnections()
+	}
+	switch {
+	case !graceful:
+		s.abandonHandlers()
+	case err == nil:
 		hctx, cancel := context.WithTimeout(ctx, s.o.responseTimeout)
 		// A call that returns as the wait ends is not abandoned.
 		if werr := s.await(hctx, func() bool { return s.active == 0 && len(s.inHandler) == 0 }); werr != nil && s.abandonHandlers() > 0 {
 			err = werr
 		}
 		cancel()
-	} else {
+	default:
 		s.abandonHandlers()
 	}
-	s.obs.Settle(obsq.BoundBy(ctx))
+	if graceful {
+		s.obs.Settle(obsq.BoundBy(ctx))
+	} else {
+		s.obs.Settle(0)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ocpp.ErrClosed, err)
 	}
 	return nil
 }
 
-// Close is Shutdown without waiting: it stops accepting connections and
-// starts closing every session with status 1001, and returns. The
-// connections close when their closing handshakes have ended (within 10 s
-// each), and a session's goroutines return then, its dispatcher with the
-// handler it runs; each session's Done says when. Shutdown waits for the
-// connections and the session handlers, not for the handlers. Close does
-// not wait for the session handlers: each call of onConnect or
+// abandonConnections counts the registered sessions, each once: their
+// connection has not closed, since closed removes a session, under s.mu,
+// before its IODone is closed.
+func (s *Server) abandonConnections() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.sessions {
+		if !sess.ioAbandoned {
+			sess.ioAbandoned = true
+			s.connsAbandoned++
+		}
+	}
+}
+
+// Close is Shutdown without the drain: it stops accepting connections,
+// closes every session with status 1001, refuses the requests that wait
+// for the Authenticator and ends the TLS handshakes in progress, and
+// returns once the sessions' connections have closed and their reader,
+// writer and pinger have returned: within the bound of the closing
+// handshake (10 s), after which a connection that has not closed is
+// counted (Stats.ConnectionsAbandoned). Frames still queued are dropped.
+// It does not wait for application code: a handler still running is
+// counted (Stats.HandlersAbandoned); each call of onConnect or
 // onDisconnect that runs when it returns is counted as abandoned
-// (Stats.SessionHandlersAbandoned), the call Close is made from included;
-// the onDisconnect calls for the sessions it closes start later and are
-// not.
+// (Stats.SessionHandlersAbandoned), the call Close is made from and the
+// onDisconnect calls of the sessions it closed included. Each session's
+// Done says when its dispatcher has returned too.
 // Close does not wait for the observations either: those still queued
 // when it returns are dropped and counted (Stats.ObservationsDropped), and
 // a callback that runs is counted as abandoned
-// (Stats.ObservationsAbandoned); those of what happens afterwards (the
-// sessions' ends) are delivered.
+// (Stats.ObservationsAbandoned), once; those of what happens afterwards
+// are delivered.
 //
 // Close is safe to call more than once and from multiple goroutines: every
 // call returns nil.
 func (s *Server) Close() error {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = s.Shutdown(ctx)
+	_ = s.shutdown(context.Background(), false)
 	return nil
 }
 
@@ -929,8 +1097,11 @@ type Session struct {
 	lingering  bool
 	// abandoned is set when a Shutdown or Close stopped waiting for the
 	// call of a session handler that runs for this session
-	// (Server.abandonHandlers), and cleared when the next starts.
-	abandoned bool
+	// (Server.abandonHandlers), and cleared when the next starts;
+	// ioAbandoned when one stopped waiting for its connection to close
+	// (Server.abandonConnections).
+	abandoned   bool
+	ioAbandoned bool
 }
 
 // reported is the error the end of the session is reported with: nil after

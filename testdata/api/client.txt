@@ -49,4 +49,4 @@ type Client struct { }
 type HandshakeError struct { StatusCode int }
 type Option func(*options)
 type Reconnect struct { WaitMinimum time.Duration RandomRange time.Duration RepeatTimes int }
-type Stats struct { ObservationsDropped uint64 ObservationsAbandoned uint64 AfterResponseRunning int AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 }
+type Stats struct { HandlersAbandoned uint64 StateHandlersAbandoned uint64 StateChangesDropped uint64 ObservationsDropped uint64 ObservationsAbandoned uint64 AfterResponseRunning int AfterResponseStarted uint64 AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 DecisionsAbandoned uint64 SendsDropped uint64 }

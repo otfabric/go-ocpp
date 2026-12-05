@@ -5,6 +5,262 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.9.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.8.1
+
+## Summary
+
+A minor release that completes the work of v0.8.0 on application code
+(otfabric/engineering CONC-R01 and CONC-R02). The client's supervisor no
+longer waits for a handler or the state handler: a lost connection is
+noticed, reported and redialled while either still runs. The client's
+`Shutdown` and the server's wait for the `Authenticator` have a bound of
+the library. Every gauge of application code that the library stopped
+waiting for has a cumulative total next to it in `Stats`. The methods of
+an error a handler returns run under the handler's containment. A station
+that streams SENDs while the CSMS awaits an answer no longer loses its
+connection: SENDs past the incoming queue are dropped and counted. The
+reports of refusals made before the `Authenticator` are counted instead of
+queued past a share per source, and security facts have places of their
+own in the observation queue. `Server.Close` waits for the connections to
+close, within the bound of the closing handshake, which is now bounded
+for every client transport. New API: fields of `client.Stats` and
+`server.Stats`. No dependency changes; the policy pin is unchanged.
+
+## Changes
+
+### Breaking
+
+No exported identifier is removed or changed; `client.Stats` and
+`server.Stats` gain fields (a composite literal of them without field
+names no longer compiles). The contracts below change;
+[docs/upgrading.md](docs/upgrading.md#v090-nothing-waits-for-application-code)
+has examples.
+
+- **The client redials while a handler runs.** Before: after a lost
+  connection, the client's supervisor waited until the handler running on
+  that connection returned; until then `State` said Connected, `Connect`
+  returned nil, and nothing was redialled. Now: the loss is recorded, and
+  redialled with `WithReconnect`, once the connection's reader, writer and
+  pinger have returned; the handler runs on, `Done` stays open until it
+  returns, and it is counted (`Stats().HandlersAbandoned`). A new
+  connection has a dispatcher of its own, so a handler of the new
+  connection can run while the old one still does. Who notices: a station
+  whose handler blocks (hardware, a slow backend) and that relied on the
+  old connection being kept until it returned; such a handler's `Call`s
+  now go to the new connection, or fail with `ocpp.ErrNotConnected`.
+- **The client's state handler no longer holds the redial.** Before: once
+  16 changes waited for a state handler that did not return, the
+  supervisor waited for it before it recorded the next lost connection.
+  Now: a change the supervisor or `Close` records drops the oldest one
+  waiting, logged at Warn and counted (`Stats().StateChangesDropped`); the
+  handler is told the latest changes when it returns. `Close` counts a
+  state handler or connection metric it leaves running
+  (`Stats().StateHandlersAbandoned`). Who notices: a state handler that
+  blocks for long and counted every change; it now sees the newest ones.
+  `Connect` still fails with `ocpp.ErrBusy` past the 16.
+- **`Client.Shutdown` ends its drain at the response timeout.** Before:
+  it waited for the calls and handlers in flight until its context ended,
+  without a bound of its own; from a handler, it waited for itself until
+  then. Now: at the response timeout at the latest, as the server's
+  `Shutdown` does; it then returns `context.DeadlineExceeded` and closes,
+  and a handler left running is counted. Who notices: code that called
+  `Shutdown(context.Background())` to wait as long as a handler takes.
+- **The server's wait for the `Authenticator` is bounded.** Before: the
+  `Authenticator` ran on the station's request goroutine, and a call that
+  ignored its context kept the station without an answer until it
+  returned; then a late allow was refused with HTTP 503 and
+  `ocpp.DecisionEnded`. Now: it runs on a goroutine of its own; the
+  request waits at most `WithHandshakeTimeout`, and not past the start of
+  `Shutdown` or `Close`: then it is refused with HTTP 503 at once
+  (`ocpp.DecisionTimedOut`, an error wrapping `ocpp.ErrTimeout`, at the
+  handshake timeout; `ocpp.DecisionEnded` at `Shutdown`, `Close` or the
+  station leaving), and the call is counted
+  (`Stats().AuthenticationsAbandoned`). It keeps its place in
+  `WithMaxStations` until it returns (`Stats().AuthenticationsRunning`);
+  its decision, when it comes, is ignored and logged at Warn. A refusal
+  whose error panics while the server reads it refuses with HTTP 500, like
+  a panicking `Authenticator`; a `runtime.Goexit` in the `Authenticator`
+  now answers HTTP 500 too, instead of closing the connection. Who
+  notices: a decision observer or `Metrics.OnConnectFailed` that expected
+  `DecisionEnded` or `ErrDecisionEnded` for an `Authenticator` past the
+  handshake timeout; an `Authenticator` that read the request after
+  returning.
+- **A SEND stream no longer closes the connection.** Before: while a CALL
+  of this end awaited its answer, a peer that had more than 256 messages
+  (or 16 times the message size limit) queued beyond the 16 had its
+  connection closed with 1008, SENDs included. Now: past that bound a
+  SEND is dropped, counted (`Stats().SendsDropped`) and logged at Warn
+  with its action and message ID, and reading goes on; a CALL past it
+  still closes the connection with 1008, since a peer may have only one
+  outstanding (OCPP-J 1.6 §4.1.1, 2.x Part 4 §4.1.1). A SEND may be sent
+  at any time, also while a CALL is outstanding (2.1 Part 4 §4.1.1,
+  §4.2.4; SPECIFICATIONS.md T5). Who notices: a CSMS or station whose SEND
+  handler falls behind a peer's stream while it awaits an answer; it now
+  loses the SENDs past the bound instead of the connection, and sees them
+  in `SendsDropped`.
+- **`Server.Close` waits for the connections.** Before: it started
+  closing the sessions and returned at once. Now: it returns once the
+  sessions' connections have closed and their reader, writer and pinger
+  have returned, within the bound of the closing handshake (10 s), after
+  which a connection that has not closed is counted
+  (`Stats().ConnectionsAbandoned`; `Shutdown` counts the same at its
+  context). The onDisconnect calls of the sessions it closed that run when
+  it returns are now counted in `Stats().SessionHandlersAbandoned`. Who
+  notices: code that called `Close` on a hot path expecting it to return
+  at once.
+- **Observation classes.** Before: every observation took any place of
+  the one queue (1024 entries, 4 MiB). Now: the last 32 places (and 128
+  KiB) are kept for security facts (decision observations, the
+  `Metrics.OnConnectFailed` reports and log records of authentication
+  refusals, the log records of refused messages), and the reports of a
+  refusal made before the `Authenticator` (no or an invalid identity, a
+  foreign Origin, the `Authenticator`'s budget, a failed TLS handshake)
+  hold at most an eighth of the queue per source and reason: past it they
+  are counted (`Stats().ObservationsCoalesced`), not queued, and a Warn
+  record says how many, with the source and reason, once none of them is
+  queued any more. Who notices: a consumer of `OnConnectFailed` that
+  counted every refused request of a flood; it now counts them from
+  `ObservationsCoalesced` and that record.
+- **`ObservationsAbandoned` counts a callback once.** Before: each call of
+  `Close` or `Shutdown` that found the same callback running counted it
+  again. Who notices: a dashboard that summed it across repeated closes.
+- **onDisconnect is recovered by the library.** Before: a panic of
+  onDisconnect left `ServeHTTP` and the `http.Server` that ran the request
+  recovered and logged it. Now: the library recovers it and logs it at
+  Error with its stack ("session handler panic"), like onConnect, and logs
+  a `runtime.Goexit` there at Error too. Who notices: monitoring that
+  looked for "http: panic serving".
+
+Consumer assessment (the organisation's dependants, read at their default
+branches): ocppctl (v0.6.4, on go-ocpp v0.8.1) runs its station with
+`WithReconnect`, a short `WithStateHandler` and an `*http.Transport`, and
+closes it with `Client.Shutdown` bounded at 5 s, below the response
+timeout, so the new bound changes nothing there. Its CSMS has an
+`Authenticator` that checks Basic credentials in memory and returns at
+once, `WithSessionHandler`, `WithMetrics`, a frame observer and
+`Shutdown` bounded at 5 s. It reads no `Stats` of go-ocpp and sets no
+decision observer. It builds and its tests pass against this release
+through a local `replace`; it needs no code change. ocpp-interop's
+go-ocpp adapter (`own/go-ocpp`; ocpp-interop v0.10.4, on v0.8.1) uses a
+frame observer, `OnProtocolError`, a call interceptor, a session handler,
+an `Authenticator` that decides from its fixture at once, and
+`Client.Shutdown` and `Server.Shutdown` bounded at 5 s; it reads no
+`Stats`. It builds and its tests pass through a local `replace`; its
+scenario results should be re-run against v0.9.0 before its pin moves.
+
+### Fixed
+
+- The client notices and redials a lost connection while a handler of
+  that connection runs, and `State`, `Err` and `Connect` say so.
+- The client's supervisor never waits for the state handler.
+- `Client.Shutdown`, also from a handler, returns at the response timeout
+  at the latest.
+- The server answers a station whose `Authenticator` does not return with
+  HTTP 503 at `WithHandshakeTimeout`, or at `Shutdown`.
+- A panic or `runtime.Goexit` in a method of an error that a handler, the
+  handler interceptor or the message authorizer returned no longer ends
+  the process or leaves the CALL unanswered: the CALL is answered with
+  `InternalError`, and the functions the handler registered with
+  `ocpp.AfterResponse` run and give back their units.
+- A 2.1 SEND stream that the receiving end's SEND handler does not keep up
+  with while it awaits an answer no longer closes the connection.
+- A blocked observation callback is counted as abandoned once.
+- Another station's authentication refusal is delivered to
+  `Metrics.OnConnectFailed` while a flood of refused requests from one
+  source fills the observation queue.
+- The closing handshake of a client whose `WithHTTPClient` transport is
+  not an `*http.Transport` is bounded (10 s): the body of the 101 response
+  is closed then.
+- An onDisconnect that panics is recovered and logged by the library.
+
+### Added
+
+- `server.Stats`: `HandlersAbandoned`, `ConnectionsAbandoned`,
+  `ObservationsCoalesced`, `AfterResponseStarted`, `DecisionsAbandoned`,
+  `AuthenticationsRunning`, `AuthenticationsAbandoned`,
+  `TLSHandshakesRunning`, `TLSHandshakesAbandoned`, `SendsDropped`.
+- `client.Stats`: `HandlersAbandoned`, `StateHandlersAbandoned`,
+  `StateChangesDropped`, `AfterResponseStarted`, `DecisionsAbandoned`,
+  `SendsDropped`.
+
+### Corrections to the v0.8.0 notes
+
+- The v0.8.0 summary and docs/upgrading.md said that no goroutine of the
+  client's supervisor waits for application code. It did: after a lost
+  connection it waited for the connection's handler, and past 16 waiting
+  changes for the state handler. v0.9.0 removes both waits; the v0.8.0
+  section now says so.
+- The v0.8.0 notes said that the regression tests of `isolation_test.go`
+  and `teardown_test.go` fail at v0.7.1 except two. Three more of
+  `teardown_test.go` pass there: `TestShutdownWaitsForOnDisconnect`,
+  `TestShutdownWaitsForOnConnect` and
+  `TestPanickingOnDisconnectReleasesItsSession`; so do
+  `TestCloseDeliversQueuedObservations` (`settle_test.go`),
+  `TestObservationPanicLogged` and `TestClientDoneAfterAbandonedHandler`
+  (`stats_test.go`). They guard behaviour v0.7.1 already had; the v0.8.0
+  section now says so.
+
+### Tests
+
+Each fails at v0.8.1 (run there with stubs for the new `Stats` fields and
+`engine.Config` counters only):
+
+- `e2e/accounting_test.go`: `TestLostConnectionNoticedWhileHandlerRuns`
+  (not redialled; `State` stays Connected),
+  `TestClientShutdownBoundedByResponseTimeout` (does not return),
+  `TestAuthenticatorWaitBounded` (no answer within the test's 60 s),
+  `TestErrorInspectionContained` (the process ends),
+  `TestRepeatedCloseCountsObservationCallbackOnce`
+  (`ObservationsAbandoned` 3), `TestServerCloseWaitsForConnections`
+  (sessions left when `Close` returns), `TestOnDisconnectPanicLogged` (not
+  logged by the library), and, for the new accounting only,
+  `TestAbandonedWorkCounted` and
+  `TestShutdownCountsConnectionsItStopsWaitingFor`.
+- `e2e/statehandler_test.go`: `TestStateHandlerSupervisorBacklog` now
+  expects every loss to be redialled while the state handler blocks, and
+  the oldest changes dropped and counted (at v0.8.1: not redialled).
+- `e2e/sendstream_test.go`: `TestSendStreamWhileAwaitingKeepsConnection`
+  (closed with 1008). `e2e/parallel_test.go`: `TestParallelSends` holds the
+  SEND handler until the CALLs are done, so that it no longer depends on
+  load (closed with 1008 at v0.8.1).
+- `e2e/securityfacts_test.go`: `TestRefusalFloodKeepsAuthenticationRefusals`
+  (the station's refusal is never delivered).
+- `internal/engine`: `TestIncomingOverflowWhileAwaiting` and
+  `TestIncomingOverflowBoundedInBytes` (replacing
+  `TestIncomingOverflowWhileAwaitingClosesConnection`): a CALL past the
+  bound closes with 1008, a SEND is dropped and counted (the SEND cases
+  fail at v0.8.1). `internal/obsq`: `TestSettleCountsACallbackOnce` (fails
+  at v0.8.1), `TestReservedForSecurityFacts`,
+  `TestRefusalReportsCoalesced`, `TestCoalesceWithoutOnCoalesceAndSettle`,
+  `TestConnectFailed`, `TestLoggerClass`. `internal/transport`:
+  `TestDialCloseBounded` gains a case with a transport of its own (does not
+  return at v0.8.1).
+- Unit tests of paths the regression tests do not reach:
+  `internal/engine` `TestNotAuthorizedError`, `internal/transport`
+  `TestRecordUpgradeDefaultTransport`, `server` `TestTLSReportOverflow`;
+  `TestOnDisconnectPanicLogged` covers `runtime.Goexit` too.
+- TESTING.md: the C-rows list them.
+
+### Documentation
+
+- API_CLIENT.md, API_SERVER.md, OBSERVABILITY.md (what can be lost, and
+  what counts it), LIMITATIONS.md, ARCHITECTURE.md, SECURITY.md,
+  ERRORS.md, docs/upgrading.md (with examples), docs/api.
+
+## Verification
+
+- `make check`; `go test -race` of the changed packages; the concurrency
+  tests 50 times at `-cpu 2,4`.
+- Changed-line coverage against v0.8.1: no uncovered changed statement.
+- gorelease against v0.8.1.
+- ocppctl and ocpp-interop (`own/go-ocpp`) build and pass their tests
+  with a local `replace`.
+
+---
+
 ## v0.8.1
 
 **Date:** 2026-12-05
@@ -57,8 +313,11 @@ passed. No API changes; no dependency changes.
 
 A minor release for otfabric/engineering CONC-R01 and CONC-R02
 (application code execution). No goroutine of a connection, of the
-client's supervisor, of the server's accept loop, of the refusal of a
-connection or of `Shutdown` waits for application code any more:
+server's accept loop, of the refusal of a connection or of `Shutdown`
+waits for application code any more (corrected in v0.9.0: the client's
+supervisor still did, after a lost connection for that connection's
+handler, and past 16 waiting changes for the state handler; v0.9.0
+removes both waits):
 observations (metrics callbacks, frame and decision observers, log
 records) are delivered from a bounded queue, dropped and counted when it
 is full; the message authorizer's decisions about incoming messages have a
@@ -230,7 +489,13 @@ Neither switches over `DecisionOutcome`.
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
   `TestObserverBlockedForOneStationOnly` and
   `TestAuthorizerStallIsPerStationAndFailsClosed`, which pass there too:
-  they show that a stall stays with its own station.
+  they show that a stall stays with its own station. Corrected in v0.9.0:
+  `TestShutdownWaitsForOnDisconnect`, `TestShutdownWaitsForOnConnect` and
+  `TestPanickingOnDisconnectReleasesItsSession` (`teardown_test.go`) pass
+  at v0.7.1 too, and so do `TestCloseDeliversQueuedObservations`
+  (`settle_test.go`), `TestObservationPanicLogged` and
+  `TestClientDoneAfterAbandonedHandler` (`stats_test.go`): they guard
+  behaviour v0.7.1 already had.
 - Tests that read an observation right after the operation that caused it
   now wait for it (`TestReconnectStopsOnClose` compares the attempts
   reported once `Close` has returned with those at `Done`;

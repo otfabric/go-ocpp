@@ -20,7 +20,7 @@ through it too (`ErrorLog`, its accept loop included).
 | Debug | Each call done or handled, with its duration; connections closed locally; a ping that is not counted because reading waits for the incoming queue |
 | Debug | A message the message authorizer allowed |
 | Info | Listening, connected, disconnected, session replaced, connection lost; CALLERRORs a handler chose to send; a message the message authorizer refused (with `outcome` and `error`) |
-| Warn | Connect failures; refused connections; malformed frames; unexpected responses; a missing pong; too many malformed frames; too many messages queued while a response is awaited (closed with 1008); a message refused because the message authorizer did not decide in time; observations dropped (`count`) |
+| Warn | Connect failures; refused connections; malformed frames; unexpected responses; a missing pong; too many malformed frames; too many messages queued while a response is awaited (a CALL: closed with 1008; a SEND: dropped, "SEND dropped"); connection refusals not reported one by one (`source`, `reason`, `count`); an `Authenticator` that did not decide in time, or decided after its station was refused; a message refused because the message authorizer did not decide in time; observations dropped (`count`) |
 | Error | Handler errors and panics (answered with `InternalError`; a panic with its `panic` value and `stack`); handler error codes the version does not define; a panic in the server's onConnect session handler (the session goes on) |
 | Error | A handler interceptor, or a function registered with `ocpp.AfterResponse`, that does not return normally: recovered, and logged with the recovered value, the `stack`, and the `action` and `message_id` of the CALL (the connection goes on) |
 | Error | A message authorizer or an `Authenticator` that does not return normally (refused); a handler that calls `runtime.Goexit`; an observation callback that panicked (`callback`, `panic`, `stack`; recovered); a callback that ended a connection's reader, writer or pinger with `runtime.Goexit` (`goroutine`; the connection is closed) |
@@ -129,6 +129,8 @@ same connection.
   server), and before the next delivery the library logs at Warn
   "observations dropped" with the count, through the application's own
   handler. A fact is not reported when the process dies before it.
+  [What can be lost](#what-can-be-lost) says which facts, and what counts
+  them.
 - <a id="after-close"></a>After `Close`: the client's `Close` and
   `Shutdown` and the server's `Shutdown` deliver the observations queued
   before them before they return, within their bound (500 ms, and what
@@ -155,6 +157,38 @@ same connection.
   reported to `OnCallHandled` with an error. `client.New` and `server.New`
   log at Warn when the dispatcher given for OCPP 2.1 does not implement
   it.
+
+### What can be lost
+
+Every observation that goes through the queue can be lost; none is lost
+without being counted. Three classes share the queue:
+
+| Class | What | Places | Past them |
+|---|---|---|---|
+| Security fact | Decision observations (`WithDecisionObserver`); on the server, the `OnConnectFailed` report and the log record of a station that reached the `Authenticator` (refused, failed, timed out or ended); the log record of a message the message authorizer refused | all 1024 entries and 4 MiB | dropped, `Stats().ObservationsDropped` |
+| Refusal before the `Authenticator` (server) | The `OnConnectFailed` report and Warn record of a request refused for its identity, its Origin, the `Authenticator`'s budget, the server closing, or a failed TLS handshake | the first 992 entries and 3.875 MiB, and at most 128 entries (an eighth of the queue) per source address and reason | counted, not queued: `Stats().ObservationsCoalesced`; once none of that source and reason is queued, a Warn record "connection refusals not reported one by one: too many from one source" gives the `source`, the `reason` and the `count` |
+| Everything else | Metrics callbacks, frame observers, the other log records; on the server, the `OnConnectFailed` report of a station the `Authenticator` allowed that is then refused (the server closing, the station already connected, `WithMaxStations`) | the first 992 entries and 3.875 MiB | dropped, `Stats().ObservationsDropped` |
+
+- The last 32 entries (128 KiB) are kept for security facts: a flood of
+  ordinary observations or of early refusals cannot take them. The
+  security facts share those places among themselves, so a burst of more
+  than 32 of them while the queue is otherwise full still drops some.
+- A coalesced refusal is still a refusal: the station got its HTTP status;
+  only the report is counted instead of delivered one by one.
+- Dropped observations are announced by a Warn record "observations
+  dropped" (`count`) before the next delivery; those dropped by `Close`
+  or past the bound of `Shutdown` are counted, not announced.
+- A callback still running when `Close` or `Shutdown` stops waiting is
+  counted once in `Stats().ObservationsAbandoned`.
+- Not in this queue: the client's `OnConnect` and `OnDisconnect` and its
+  state handler (`WithStateHandler`), which have a queue of their own:
+  past 16 waiting changes the oldest is dropped,
+  logged at Warn and counted (`Stats().StateChangesDropped` of the
+  client).
+- A 2.1 SEND that arrives past the bound of the incoming queue while a
+  CALL of this end awaits its answer is dropped, logged at Warn ("SEND
+  dropped") and counted (`Stats().SendsDropped`); it is a message, not an
+  observation, and listed here because it too is lost without an answer.
 
 ## Tracing
 

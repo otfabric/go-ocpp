@@ -62,15 +62,22 @@ func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 // WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401,
 // and the error is logged but not sent.
 //
-// Authenticate is called on the goroutine of the station's HTTP request,
-// for several stations at once: at most WithMaxStations at a time, after
-// which a station is refused with HTTP 503 without asking it. Its context
-// ends when the station leaves or WithHandshakeTimeout after it is called;
-// it may block within it. An allow returned after the context ended
-// refuses with HTTP 503. One that does not return keeps its place in that
-// count until it does. One that panics or calls runtime.Goexit is
-// recovered by the server, logged with its stack, and refuses (HTTP 500,
-// DecisionFailed); its place is given back.
+// Authenticate is called on a goroutine of its own for each station's
+// HTTP request, for several stations at once: at most WithMaxStations at a
+// time, an eighth of them (at least one) per source, after which a station
+// is refused with HTTP 503 without asking it. Its context ends when the
+// station leaves, WithHandshakeTimeout after it is called, or when
+// Shutdown or Close begins; it may block within it. The request waits for
+// it no longer: then the station is refused with HTTP 503
+// (ocpp.DecisionTimedOut at the handshake timeout, ocpp.DecisionEnded
+// otherwise), the call is counted (Stats.AuthenticationsAbandoned), and
+// its decision, when it returns, is ignored and logged; an allow returned
+// as the wait ends refuses too. One that does not return keeps its place
+// in that count until it does (Stats.AuthenticationsRunning). One that
+// panics or calls runtime.Goexit is recovered by the server, logged with
+// its stack, and refuses (HTTP 500, DecisionFailed); so does a refusal
+// whose error panics while the server reads it. Its place is given back
+// when it returns, however it returns.
 type Authenticator interface {
 	Authenticate(ctx context.Context, r ConnectRequest) error
 }

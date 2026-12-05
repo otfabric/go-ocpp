@@ -50,7 +50,7 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | `ErrNotConnected` | A client without an open connection is asked to call, including while it reconnects. Nothing is queued |
 | `ErrConnectFailed` | `Client.Connect` failed: dial, TLS, HTTP status (in the message), WebSocket handshake, or no common subprotocol (then it also wraps `ErrUnsupportedVersion`); `Client.Err` after it |
 | `ErrConnectionLost` | A call was pending or queued when the connection broke; `Session.Err` after the station went away; `Client.Err` while the client is disconnected after a lost connection |
-| `ErrTimeout` | No response to a CALL arrived within the response timeout. The error also matches `context.DeadlineExceeded`; the error of a `Call` that ended with its caller's own deadline does not match `ErrTimeout`. The peer may have executed the CALL ([Retries](#retries)). Also wrapped in the error of a message the message authorizer did not decide in time (`DecisionTimedOut`) |
+| `ErrTimeout` | No response to a CALL arrived within the response timeout. The error also matches `context.DeadlineExceeded`; the error of a `Call` that ended with its caller's own deadline does not match `ErrTimeout`. The peer may have executed the CALL ([Retries](#retries)). Also wrapped in the error of a message the message authorizer did not decide in time, and in `OnConnectFailed`'s error for a station whose `Authenticator` did not decide within the handshake timeout (HTTP 503; both `DecisionTimedOut`) |
 | `ErrBusy` (decisions) | Wrapped in the error of an incoming message refused because no unit of the message authorizer's budget was free (`DecisionTimedOut`) |
 | `ErrBusy` | The queue of calls waiting for the single outgoing slot is full |
 | `ErrWrongDirection` | A call function is used for an action the connection's role does not send |
@@ -59,9 +59,9 @@ is listed per role in [API_CLIENT.md](API_CLIENT.md#errors-by-method) and
 | `ErrUnexpectedResponse` | Reported through `Metrics.OnProtocolError` for late, duplicate or unknown responses; never returned by a call |
 | `ErrInvalidMessage` | A request (before sending) or a response (on arrival) does not conform to its schema; wrapped by every `*ValidationError`. A response failing validation is also wrapped in `ErrProtocol`; on OCPP 2.1 it is also answered with a CALLRESULTERROR |
 | `ErrInvalidOption` | A constructor was given an invalid option, for example a rate for `WithIncomingRateLimit` that is negative or not a finite number |
-| `ErrHandlerPanic` | Application code did not return normally (a panic, or `runtime.Goexit`): reported through `Metrics.OnCallHandled` for a handler, the handler interceptor around it or the message authorizer (the CALL is answered with `InternalError`); wrapped in `Session.Err` or `Client.Err` when a callback on a connection's reader, writer or pinger called `runtime.Goexit` (the connection is closed with 1011); wrapped in `OnConnectFailed`'s error when the server's `Authenticator` failed (HTTP 500); wrapped with `ErrNotAuthorized` in the error of a `Call` or `Send` whose authorizer failed |
+| `ErrHandlerPanic` | Application code did not return normally (a panic, or `runtime.Goexit`): reported through `Metrics.OnCallHandled` for a handler, the handler interceptor around it, the message authorizer, or a method of the error one of them returned (the CALL is answered with `InternalError`); wrapped in `Session.Err` or `Client.Err` when a callback on a connection's reader, writer or pinger called `runtime.Goexit` (the connection is closed with 1011); wrapped in `OnConnectFailed`'s error when the server's `Authenticator`, or a method of its error, failed (HTTP 500); wrapped with `ErrNotAuthorized` in the error of a `Call` or `Send` whose authorizer failed |
 | `ErrNotAuthorized` | The message authorizer refused a message: returned by `Call` and `Send` for an outgoing one (nothing is sent); in `OnCallHandled`'s error for an incoming CALL (answered with `SecurityError`, or the code of the `*CallError` the authorizer returned); the authorizer's error, or `ErrDecisionEnded`, is wrapped next to it. `Decision.Err` is the authorizer's own error |
-| `ErrDecisionEnded` | A decision ended by the event that ends it: the connection ended while the message authorizer decided an incoming message (refused at once, and so is a later allow), or the station's request ended or `Shutdown` began while the server's `Authenticator` ran and it then allowed (HTTP 503). The decision is refused; its observer gets `DecisionEnded` |
+| `ErrDecisionEnded` | A decision ended by the event that ends it: the connection ended while the message authorizer decided an incoming message (refused at once, and so is a later allow), or the station's request ended or `Shutdown` or `Close` began while the server's `Authenticator` ran (HTTP 503 at once; its decision is ignored). The decision is refused; its observer gets `DecisionEnded` |
 
 Package `server` adds:
 
@@ -217,8 +217,8 @@ authenticator at Error).
 | 403 | A browser Origin of another host, not allowed by `WithOriginPatterns` | `server.ErrOriginRefused` |
 | 404 | No identity in the URL; `server.ErrUnknownStation` from the authenticator | `server.ErrInvalidIdentity`; `server.ErrNotAuthenticated` |
 | 409 | The identity is connected and the policy is `RejectNew` | `server.ErrAlreadyConnected` |
-| 500 | The authenticator panicked (after a `runtime.Goexit` the connection is closed instead) | `server.ErrNotAuthenticated`, `ocpp.ErrHandlerPanic` |
-| 503 | `WithMaxStations` reached; the server is shutting down; the authenticator allowed after the station's request ended or `Shutdown` began | `server.ErrStationLimit`; `ocpp.ErrClosed`; `ocpp.ErrDecisionEnded` |
+| 500 | The authenticator panicked or called `runtime.Goexit`, or so did a method of its error while the server read it | `server.ErrNotAuthenticated`, `ocpp.ErrHandlerPanic` |
+| 503 | `WithMaxStations` reached; the server is shutting down; the authenticator did not decide within the handshake timeout, or before the station's request ended or `Shutdown` or `Close` began | `server.ErrStationLimit`; `ocpp.ErrClosed`; `ocpp.ErrTimeout`; `ocpp.ErrDecisionEnded` |
 | 101, then close 1008 | No OCPP subprotocol in common: the handshake completes without one and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2); the client's error also wraps `ocpp.ErrUnsupportedVersion` | `ocpp.ErrUnsupportedVersion` |
 
 ## WebSocket close codes
@@ -229,7 +229,7 @@ authenticator at Error).
 | 1001 | Server `Shutdown` or `Close` | `ocpp.ErrConnectionLost` with an `*ocpp.CloseError`, `Normal()` |
 | 1003 | A binary message arrived: OCPP-J uses text only | `ocpp.ErrConnectionLost` |
 | 1007 | A text message that is not valid UTF-8 arrived (RFC 6455 §8.1) | `ocpp.ErrConnectionLost` |
-| 1008 | No subprotocol in common; a session replaced; `WithMaxBadMessages` reached | `ocpp.ErrConnectionLost` |
+| 1008 | No subprotocol in common; a session replaced; `WithMaxBadMessages` reached; a CALL past the bound of the incoming queue while a CALL of this end awaits its answer | `ocpp.ErrConnectionLost` |
 | 1009 | A message over `WithMaxMessageSize`, after decompression | `ocpp.ErrConnectionLost` |
 | 1011 | A read error the library cannot attribute; a callback on the connection's reader, writer or pinger (a frame observer, a metrics method) called `runtime.Goexit` (the closing end's error wraps `ocpp.ErrHandlerPanic`) | `ocpp.ErrConnectionLost` |
 | none (aborted) | No pong within `WithPingInterval`; a write over `WithWriteTimeout` | `ocpp.ErrConnectionLost` |
@@ -251,8 +251,9 @@ BootNotification answered with `Rejected` and an Authorize answered with
   matches `context.DeadlineExceeded` too, so code that treats every passed
   deadline alike sees it. A response that arrived is never reported as a
   timeout: the connection is read while a CALL awaits its response, also
-  when the incoming queue is full (up to 256 messages more; a peer that
-  sends more is closed with 1008).
+  when the incoming queue is full (up to 256 messages more; past that a
+  SEND is dropped and counted, and a CALL closes the connection with
+  1008).
 - When `ctx` ends first, `Call` returns `ctx.Err()` at once: for a deadline
   of the caller's, `context.DeadlineExceeded`, which does not match
   `ErrTimeout`. If the CALL was

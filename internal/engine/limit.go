@@ -14,12 +14,13 @@ import (
 // connection that took it has ended: an abandoned callback keeps its
 // account.
 type Limit struct {
-	mu      sync.Mutex
-	max     int
-	share   int
-	n       int
-	by      map[string]int
-	refused atomic.Uint64
+	mu       sync.Mutex
+	max      int
+	share    int
+	n        int
+	by       map[string]int
+	refused  atomic.Uint64
+	acquired atomic.Uint64
 }
 
 // NewLimit returns a Limit of max units, share of them per key.
@@ -40,6 +41,10 @@ func (l *Limit) Running() int {
 // Refused returns how many Acquires found no unit free.
 func (l *Limit) Refused() uint64 { return l.refused.Load() }
 
+// Acquired returns how many units have been taken in all: with Running,
+// how many have been given back.
+func (l *Limit) Acquired() uint64 { return l.acquired.Load() }
+
 type keyBudget struct {
 	l   *Limit
 	key string
@@ -55,6 +60,7 @@ func (k keyBudget) Acquire() bool {
 	}
 	l.n++
 	l.by[k.key]++
+	l.acquired.Add(1)
 	return true
 }
 

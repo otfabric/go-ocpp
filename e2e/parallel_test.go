@@ -252,13 +252,22 @@ func TestShutdownUnderLoad(t *testing.T) {
 	}
 }
 
-// SENDs from many goroutines while CALLs are under way in both directions
-// (OCPP 2.1): every SEND arrives once, and no CALL is affected.
+// SENDs from many goroutines of a station, and CALLs from many goroutines
+// of the CSMS, on one connection: no SEND arrives twice, and every CALL is
+// answered. The CSMS's SEND handler is held until the CALLs are done, so
+// that the SENDs pile up while the CALLs await their answers: those past
+// the incoming queue are dropped and counted (Stats.SendsDropped), and the
+// connection stays.
 func TestParallelSends(t *testing.T) {
 	noLeak(t)
 	var received sync.Map
 	var count atomic.Int64
+	gate := make(chan struct{})
+	var opened sync.Once
+	open := func() { opened.Do(func() { close(gate) }) }
+	t.Cleanup(open)
 	d := &sendRecorder{echo: ocpp.DispatcherFunc(echo), onSend: func(payload json.RawMessage) {
+		<-gate
 		if _, dup := received.LoadOrStore(string(payload), true); dup {
 			t.Errorf("SEND %s arrived twice", payload)
 		}
@@ -271,7 +280,7 @@ func TestParallelSends(t *testing.T) {
 	const senders, sends = 8, 50
 	var wg sync.WaitGroup
 	for g := range senders {
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range sends {
@@ -281,6 +290,10 @@ func TestParallelSends(t *testing.T) {
 				}
 			}
 		}()
+	}
+	wg.Wait()
+	for range senders {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range 10 {
@@ -292,7 +305,8 @@ func TestParallelSends(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	eventually(t, "every SEND received", func() bool { return count.Load() == senders*sends })
+	open()
+	eventually(t, "every SEND received or dropped", func() bool { return count.Load()+int64(srv.Stats().SendsDropped) == senders*sends })
 }
 
 // sendRecorder answers CALLs with echo and records SENDs.

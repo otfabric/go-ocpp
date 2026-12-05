@@ -37,6 +37,18 @@ func (s queuedMetrics) OnConnectFailed(info ocpp.ConnInfo, err error) {
 	s.q.Post("Metrics.OnConnectFailed", 0, func() { s.m.OnConnectFailed(info, err) })
 }
 
+// ConnectFailed reports a refused or failed connection to m's
+// OnConnectFailed as an observation of class c, when m is one that
+// Metrics returned; otherwise it calls m.
+func ConnectFailed(m ocpp.Metrics, c Class, info ocpp.ConnInfo, err error) {
+	s, ok := m.(queuedMetrics)
+	if !ok {
+		m.OnConnectFailed(info, err)
+		return
+	}
+	s.q.PostAs(c, "Metrics.OnConnectFailed", 0, func() { s.m.OnConnectFailed(info, err) })
+}
+
 func (s queuedMetrics) OnDisconnect(info ocpp.ConnInfo, err error) {
 	s.q.Post("Metrics.OnDisconnect", 0, func() { s.m.OnDisconnect(info, err) })
 }
@@ -69,14 +81,28 @@ func FrameObserver(q *Queue, f ocpp.FrameObserver) ocpp.FrameObserver {
 	}
 }
 
-// DecisionObserver returns f delivered through q, or nil.
+// DecisionObserver returns f delivered through q, or nil. Decisions are
+// security facts (Security).
 func DecisionObserver(q *Queue, f ocpp.DecisionObserver) ocpp.DecisionObserver {
 	if f == nil {
 		return nil
 	}
 	return func(d ocpp.Decision) {
-		q.Post("decision observer", 0, func() { f(d) })
+		q.PostAs(Security(), "decision observer", 0, func() { f(d) })
 	}
+}
+
+type classKey struct{}
+
+// WithClass returns ctx carrying c, for a record logged with it through a
+// Logger: the record is posted as an observation of class c.
+func WithClass(ctx context.Context, c Class) context.Context {
+	return context.WithValue(ctx, classKey{}, c)
+}
+
+func classOf(ctx context.Context) Class {
+	c, _ := ctx.Value(classKey{}).(Class)
+	return c
 }
 
 // Logger returns l with its handler delivered through q, or nil for a nil l.
@@ -162,8 +188,9 @@ func (h *handler) Enabled(_ context.Context, l slog.Level) bool { return h.root.
 func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 	r = r.Clone()
 	size := len(r.Message) + 32*r.NumAttrs()
+	c := classOf(ctx)
 	ctx = context.WithoutCancel(ctx)
-	h.q.Post("logger", size, func() {
+	h.q.PostAs(c, "logger", size, func() {
 		d := h.handler()
 		on := d.Enabled(ctx, r.Level)
 		h.root.store(r.Level, on)

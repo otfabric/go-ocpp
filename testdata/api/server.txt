@@ -73,7 +73,7 @@ type ReplacePolicy uint8
 type Secret string
 type Server struct { }
 type Session struct { }
-type Stats struct { Sessions int Lingering int ObservationsDropped uint64 ObservationsAbandoned uint64 SessionHandlersAbandoned uint64 AfterResponseRunning int AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 }
+type Stats struct { Sessions int Lingering int HandlersAbandoned uint64 ConnectionsAbandoned uint64 ObservationsDropped uint64 ObservationsCoalesced uint64 ObservationsAbandoned uint64 SessionHandlersAbandoned uint64 AfterResponseRunning int AfterResponseStarted uint64 AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 DecisionsAbandoned uint64 AuthenticationsRunning int AuthenticationsAbandoned uint64 TLSHandshakesRunning int TLSHandshakesAbandoned uint64 SendsDropped uint64 }
 type StatusError struct { Code int Err error }
 var ErrAlreadyConnected
 var ErrInvalidIdentity

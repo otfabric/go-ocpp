@@ -329,9 +329,11 @@ func TestStateHandlerClosesWhileConnecting(t *testing.T) {
 }
 
 // C5: while a state handler on a goroutine of the library does not return,
-// the supervisor records lost connections and redials until 16 changes
-// wait; it then waits to record the next loss, until the handler returns
-// (the redials go on) or Close (it ends).
+// the supervisor still records every lost connection and redials: it never
+// waits for the handler. Past 16 changes waiting to be reported, the oldest
+// is dropped for the newest and counted (Stats.StateChangesDropped); once
+// the handler returns, it is told the latest changes. Close does not wait
+// for the handler either, and counts it (Stats.StateHandlersAbandoned).
 func TestStateHandlerSupervisorBacklog(t *testing.T) {
 	for _, release := range []bool{true, false} {
 		name := "until Close"
@@ -345,12 +347,25 @@ func TestStateHandlerSupervisorBacklog(t *testing.T) {
 			gate := make(chan struct{})
 			blocked := make(chan struct{})
 			var once sync.Once
+			var mu sync.Mutex
+			var after []ocpp.State
 			handler := func(s ocpp.State, _ error) {
+				held := false
 				if s == ocpp.Disconnected {
 					once.Do(func() {
+						held = true
 						close(blocked)
 						<-gate
 					})
+				}
+				select {
+				case <-gate:
+					if !held {
+						mu.Lock()
+						after = append(after, s)
+						mu.Unlock()
+					}
+				default:
 				}
 			}
 			defer func() {
@@ -368,32 +383,16 @@ func TestStateHandlerSupervisorBacklog(t *testing.T) {
 				t.Fatalf("Connect: %v", err)
 			}
 			cur := nextSession(t, sessions)
-			waiting := false
-			for cycles := 0; !waiting; cycles++ {
-				if cycles > 16 {
-					t.Fatal("the supervisor did not wait for the state handler")
-				}
+			// Each loss records Disconnected, Connecting and Connected: 24
+			// losses are far past the 16 changes that wait.
+			for i := range 24 {
 				if err := cur.Close(); err != nil {
 					t.Fatal(err)
 				}
-				// The redial's session, or the supervisor waiting to
-				// record the loss.
-				deadline := time.Now().Add(bound)
-				for {
-					select {
-					case s := <-sessions:
-						cur = s
-					default:
-						if goroutinesIn("client.(*Client).waitReported") == 0 {
-							if time.Now().After(deadline) {
-								t.Fatal("neither a redial nor a wait")
-							}
-							runtime.Gosched()
-							continue
-						}
-						waiting = true
-					}
-					break
+				select {
+				case cur = <-sessions:
+				case <-time.After(bound):
+					t.Fatalf("loss %d while the state handler blocks: not redialled within %v (State %v)", i+1, bound, c.State())
 				}
 			}
 			select {
@@ -401,11 +400,23 @@ func TestStateHandlerSupervisorBacklog(t *testing.T) {
 			default:
 				t.Fatal("the handler was not held")
 			}
+			if n := c.Stats().StateChangesDropped; n == 0 {
+				t.Fatal("no state change dropped past the backlog")
+			}
 			if release {
 				close(gate)
-				nextSession(t, sessions) // the loss is recorded, and the client redials
+				eventually(t, "the latest state reported", func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					return len(after) > 0 && after[len(after)-1] == ocpp.Connected
+				})
+				within(t, "Close", func() { _ = c.Close() })
+				return
 			}
 			within(t, "Close", func() { _ = c.Close() })
+			if n := c.Stats().StateHandlersAbandoned; n != 1 {
+				t.Fatalf("StateHandlersAbandoned %d after Close with the state handler running, want 1", n)
+			}
 		})
 	}
 }

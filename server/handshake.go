@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-ocpp"
+	"github.com/otfabric/go-ocpp/internal/obsq"
 )
 
 // maxQueuedRefusals is how many refused handshakes wait to be reported;
@@ -39,6 +40,10 @@ type tlsAcceptor struct {
 	max, share int
 	log        *slog.Logger
 	metrics    ocpp.Metrics
+	// running and abandoned are the server's (Stats.TLSHandshakesRunning,
+	// Stats.TLSHandshakesAbandoned).
+	running   *atomic.Int64
+	abandoned *atomic.Uint64
 
 	// ctx ends when the listener is closed, and with it every handshake.
 	ctx    context.Context
@@ -73,10 +78,12 @@ type refusal struct {
 
 // newTLSAcceptor starts accepting on raw. Its goroutines end when it is
 // closed, the reporter once it has reported what was refused.
-func newTLSAcceptor(raw net.Listener, cfg *tls.Config, timeout time.Duration, budget int, log *slog.Logger, metrics ocpp.Metrics) *tlsAcceptor {
+func newTLSAcceptor(raw net.Listener, cfg *tls.Config, timeout time.Duration, budget int, log *slog.Logger, metrics ocpp.Metrics,
+	running *atomic.Int64, abandoned *atomic.Uint64) *tlsAcceptor {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &tlsAcceptor{
 		raw: raw, cfg: cfg, timeout: timeout, max: budget, share: shareOf(budget), log: log, metrics: metrics,
+		running: running, abandoned: abandoned,
 		ctx: ctx, cancel: cancel, out: make(chan accepted), refusals: make(chan refusal, maxQueuedRefusals),
 		bySource: make(map[string]int), accepting: make(chan struct{}),
 	}
@@ -147,6 +154,7 @@ func (a *tlsAcceptor) admit(conn net.Conn) {
 	default:
 		a.pending++
 		a.bySource[src]++
+		a.running.Add(1)
 	}
 	a.mu.Unlock()
 	if err != nil {
@@ -169,8 +177,12 @@ func (a *tlsAcceptor) handshake(conn net.Conn, src string) {
 	defer cancel()
 	// The deadline closes the connection, also while a callback that
 	// ignores the context runs; the callback keeps the place until it
-	// returns.
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	// returns. The handshake is counted as abandoned then: nothing waits
+	// for it any more.
+	stop := context.AfterFunc(ctx, func() {
+		a.abandoned.Add(1)
+		_ = conn.Close()
+	})
 	tc := tls.Server(conn, a.cfg)
 	err := tc.HandshakeContext(ctx)
 	if !stop() {
@@ -199,6 +211,7 @@ func (a *tlsAcceptor) deliver(conn net.Conn) error {
 }
 
 func (a *tlsAcceptor) release(src string) {
+	a.running.Add(-1)
 	a.mu.Lock()
 	a.pending--
 	if a.bySource[src]--; a.bySource[src] == 0 {
@@ -207,10 +220,13 @@ func (a *tlsAcceptor) release(src string) {
 	a.mu.Unlock()
 }
 
-// failed reports a connection that did not reach the http.Server.
+// failed reports a connection that did not reach the http.Server. It is
+// a refusal before the Authenticator: the reports of one source hold at
+// most obsq.Share places of the observation queue.
 func (a *tlsAcceptor) failed(addr string, err error) {
-	a.metrics.OnConnectFailed(ocpp.ConnInfo{Role: ocpp.CSMS, RemoteAddr: addr}, err)
-	a.log.Warn("connection refused", "remote", addr, "error", err)
+	c := obsq.Refusal(sourceOf(addr), "tls")
+	obsq.ConnectFailed(a.metrics, c, ocpp.ConnInfo{Role: ocpp.CSMS, RemoteAddr: addr}, err)
+	a.log.Log(obsq.WithClass(context.Background(), c), slog.LevelWarn, "connection refused", "remote", addr, "error", err)
 }
 
 // report reports the refused connections, off the goroutine that accepts.
@@ -224,8 +240,9 @@ func (a *tlsAcceptor) report() {
 
 func (a *tlsAcceptor) reportOverflow() {
 	n := a.overflow.Swap(0)
+	c := obsq.Refusal("", "tls")
 	for range n {
-		a.metrics.OnConnectFailed(ocpp.ConnInfo{Role: ocpp.CSMS}, fmt.Errorf("%w: TLS handshakes in progress", ErrStationLimit))
+		obsq.ConnectFailed(a.metrics, c, ocpp.ConnInfo{Role: ocpp.CSMS}, fmt.Errorf("%w: TLS handshakes in progress", ErrStationLimit))
 	}
 	if n > 0 {
 		a.log.Warn("connections refused", "count", n, "error", ErrStationLimit)

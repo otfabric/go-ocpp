@@ -83,7 +83,7 @@ type Authenticator interface {
 
 Authenticator decides whether a station may connect. It runs before the WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401, and the error is logged but not sent.
 
-Authenticate is called on the goroutine of the station's HTTP request, for several stations at once: at most WithMaxStations at a time, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves or WithHandshakeTimeout after it is called; it may block within it. An allow returned after the context ended refuses with HTTP 503. One that does not return keeps its place in that count until it does. One that panics or calls runtime.Goexit is recovered by the server, logged with its stack, and refuses (HTTP 500, DecisionFailed); its place is given back.
+Authenticate is called on a goroutine of its own for each station's HTTP request, for several stations at once: at most WithMaxStations at a time, an eighth of them (at least one) per source, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves, WithHandshakeTimeout after it is called, or when Shutdown or Close begins; it may block within it. The request waits for it no longer: then the station is refused with HTTP 503 (ocpp.DecisionTimedOut at the handshake timeout, ocpp.DecisionEnded otherwise), the call is counted (Stats.AuthenticationsAbandoned), and its decision, when it returns, is ignored and logged; an allow returned as the wait ends refuses too. One that does not return keeps its place in that count until it does (Stats.AuthenticationsRunning). One that panics or calls runtime.Goexit is recovered by the server, logged with its stack, and refuses (HTTP 500, DecisionFailed); so does a refusal whose error panics while the server reads it. Its place is given back when it returns, however it returns.
 
 #### func AnyOf
 
@@ -213,7 +213,7 @@ WithHandlerInterceptor wraps the handling of every CALL from a station.
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator, whoever listens.
+WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator and the request's wait for it, whoever listens (DefaultHandshakeTimeout when d is zero or negative: no value makes the wait unbounded).
 
 #### func WithIncomingRateLimit
 
@@ -221,7 +221,7 @@ WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request heade
 func WithIncomingRateLimit(perSecond float64, burst int) Option
 ```
 
-WithIncomingRateLimit dispatches at most perSecond of a station's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue (16 messages) is full, reading from the connection waits too, and with it the pongs (see WithPingInterval). While a CALL of the server awaits its answer, reading goes on, so that the answer is received, and the messages read are queued beyond that, up to 256 messages or 16 times the message size limit; a station that sends more than that while its answer is awaited has its connection closed with status 1008 (policy violation). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
+WithIncomingRateLimit dispatches at most perSecond of a station's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue (16 messages) is full, reading from the connection waits too, and with it the pongs (see WithPingInterval). While a CALL of the server awaits its answer, reading goes on, so that the answer is received, and the messages read are queued beyond that, up to 256 messages or 16 times the message size limit. Past that, while the answer is awaited, a SEND of the station is dropped, logged at Warn and counted (Stats.SendsDropped), and a CALL closes the connection with status 1008 (policy violation). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
 
 #### func WithLogger
 
@@ -327,7 +327,7 @@ WithResponseTimeout sets how long a CALL to a station waits for its response (De
 func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, error)) Option
 ```
 
-WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned. Shutdown waits for both within its context and the response timeout, and counts a call it stops waiting for (Stats.SessionHandlersAbandoned). A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect that does not return normally is recovered and logged with its stack, and the session goes on; onDisconnect is not recovered by the server: the HTTP server that runs the request does that, when the session is already removed.
+WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned. Shutdown waits for both within its context and the response timeout, and counts a call it stops waiting for (Stats.SessionHandlersAbandoned). A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect or onDisconnect that does not return normally is recovered and logged with its stack; after onConnect the session goes on.
 
 #### func WithTLS
 
@@ -452,11 +452,21 @@ type Server struct {
 	// runs, which Shutdown waits for, and handlersAbandoned counts the
 	// calls it stopped waiting for (Stats.SessionHandlersAbandoned).
 
+	// connsAbandoned counts the sessions whose connection had not closed
+	// when Shutdown or Close stopped waiting for it, each session once.
+
+	// closeCtx ends when Shutdown or Close begins: the Authenticator's
+	// decisions then end (authenticate), and with them the requests'
+	// wait for them.
+
 	// obs delivers the observations (Metrics, the frame and decision
 	// observers, the log records) off the goroutines that make them.
 
 	// after and decisions bound the AfterResponse functions and the
 	// decisions of the message authorizer on incoming messages.
+
+	// The counts of Stats that the engine, the TLS handshakes and the
+	// Authenticator's requests keep (Stats documents each).
 
 }
 ```
@@ -477,7 +487,7 @@ New returns a Server.
 func (s *Server) Close() error
 ```
 
-Close is Shutdown without waiting: it stops accepting connections and starts closing every session with status 1001, and returns. The connections close when their closing handshakes have ended (within 10 s each), and a session's goroutines return then, its dispatcher with the handler it runs; each session's Done says when. Shutdown waits for the connections and the session handlers, not for the handlers. Close does not wait for the session handlers: each call of onConnect or onDisconnect that runs when it returns is counted as abandoned (Stats.SessionHandlersAbandoned), the call Close is made from included; the onDisconnect calls for the sessions it closes start later and are not. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned); those of what happens afterwards (the sessions' ends) are delivered.
+Close is Shutdown without the drain: it stops accepting connections, closes every session with status 1001, refuses the requests that wait for the Authenticator and ends the TLS handshakes in progress, and returns once the sessions' connections have closed and their reader, writer and pinger have returned: within the bound of the closing handshake (10 s), after which a connection that has not closed is counted (Stats.ConnectionsAbandoned). Frames still queued are dropped. It does not wait for application code: a handler still running is counted (Stats.HandlersAbandoned); each call of onConnect or onDisconnect that runs when it returns is counted as abandoned (Stats.SessionHandlersAbandoned), the call Close is made from and the onDisconnect calls of the sessions it closed included. Each session's Done says when its dispatcher has returned too. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned), once; those of what happens afterwards are delivered.
 
 Close is safe to call more than once and from multiple goroutines: every call returns nil.
 
@@ -511,11 +521,11 @@ ServeHTTP accepts one station's WebSocket connection and serves it until it ends
 func (s *Server) Shutdown(ctx context.Context) error
 ```
 
-Shutdown stops accepting connections and drains every session: new CALLs and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that have not started are no longer dispatched, and what is in flight (a CALL awaiting its answer, a handler that has started, a frame queued or being written) is finished, or ctx ends, or the response timeout passes, after which an answer would come too late. It then closes every session with status 1001 (going away) and waits until their connections have closed (within the bound of the closing handshake) or ctx ends.
+Shutdown stops accepting connections and drains every session: new CALLs and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that have not started are no longer dispatched, and what is in flight (a CALL awaiting its answer, a handler that has started, a frame queued or being written) is finished, or ctx ends, or the response timeout passes, after which an answer would come too late. It then closes every session with status 1001 (going away) and waits until their connections have closed (within the bound of the closing handshake) or ctx ends; a session whose connection has not closed then is counted (Stats.ConnectionsAbandoned). The requests that wait for the Authenticator are refused with HTTP 503 at once (Stats.AuthenticationsAbandoned counts the calls still running), and so are the TLS handshakes in progress (Stats.TLSHandshakesAbandoned).
 
-It then waits for the calls of the session handlers (onConnect and onDisconnect, WithSessionHandler) that run, the onDisconnect of the sessions it closed included, until they have returned or ctx ends or the response timeout passes (WithResponseTimeout; it is never unbounded). Each call still running then is counted as abandoned (Stats.SessionHandlersAbandoned), once, and runs on. The library cannot tell the call it runs in: called from a session handler, Shutdown waits for that call too, and so until ctx ends or the response timeout passes, and counts it; Close from a session handler returns at once.
+It then waits for the calls of the session handlers (onConnect and onDisconnect, WithSessionHandler) that run, the onDisconnect of the sessions it closed included, until they have returned or ctx ends or the response timeout passes (WithResponseTimeout; it is never unbounded). Each call still running then is counted as abandoned (Stats.SessionHandlersAbandoned), once, and runs on. The library cannot tell the call it runs in: called from a session handler, Shutdown waits for that call too, and so until ctx ends or the response timeout passes, and counts it; Close from a session handler does not wait for it.
 
-It does not wait for other application code: a handler that is still running. What still runs is counted (Stats.Lingering) and no goroutine of the library waits for it. The observations (Metrics, the frame and decision observers, log records) queued before it returns are delivered before it returns, within what remains of ctx and at most 500 ms: what is still queued then is dropped and counted (Stats.ObservationsDropped), and a callback still running is not waited for (Stats.ObservationsAbandoned). The observations of what happens afterwards (a refusal, a session that ends later) are delivered as before.
+It does not wait for other application code: a handler that is still running when its session's connection has closed is counted (Stats.HandlersAbandoned, and Stats.Lingering while it runs), and no goroutine of the library waits for it. The observations (Metrics, the frame and decision observers, log records) queued before it returns are delivered before it returns, within what remains of ctx and at most 500 ms: what is still queued then is dropped and counted (Stats.ObservationsDropped), and a callback still running is not waited for (Stats.ObservationsAbandoned). The observations of what happens afterwards (a refusal, a session that ends later) are delivered as before.
 
 It returns nil when the connections have closed and no call of a session handler runs. Otherwise it returns an error that matches ocpp.ErrClosed and ctx's error, or context.DeadlineExceeded when the response timeout passed first; the server is closed either way.
 
@@ -561,7 +571,9 @@ type Session struct {
 
 	// abandoned is set when a Shutdown or Close stopped waiting for the
 	// call of a session handler that runs for this session
-	// (Server.abandonHandlers), and cleared when the next starts.
+	// (Server.abandonHandlers), and cleared when the next starts;
+	// ioAbandoned when one stopped waiting for its connection to close
+	// (Server.abandonConnections).
 
 }
 ```
@@ -692,6 +704,15 @@ type Stats struct {
 	// application code still runs: a handler, onConnect or onDisconnect
 	// that has not returned. Each still counts against WithMaxStations.
 	Lingering int
+	// HandlersAbandoned counts the sessions whose connection closed while
+	// application code ran on their dispatcher (a handler, the handler
+	// interceptor, a SEND handler): Close and Shutdown do not wait for it.
+	// The session counts as Lingering until it returns.
+	HandlersAbandoned uint64
+	// ConnectionsAbandoned counts the registered sessions whose connection
+	// had not closed (their reader, writer and pinger had not returned)
+	// when Close or Shutdown stopped waiting for it, each session once.
+	ConnectionsAbandoned uint64
 	// ObservationsDropped counts the observations (Metrics callbacks,
 	// frame observer and decision observer calls, log records) dropped
 	// because the bounded queue that delivers them was full: an
@@ -701,10 +722,19 @@ type Stats struct {
 	// Shutdown or Close stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// ObservationsCoalesced counts the reports of refused connections
+	// (Metrics.OnConnectFailed and their log records) that were counted
+	// instead of queued: those of a refusal before the Authenticator (no
+	// or an invalid station identity, a foreign Origin, the Authenticator's
+	// budget, a failed TLS handshake) once those of one source and reason
+	// held an eighth of the observation queue. Once none of them is queued
+	// any more, a Warn record says how many, with the source and reason.
+	ObservationsCoalesced uint64
 	// ObservationsAbandoned counts the observation callbacks (or log
 	// handler calls) that were still running when Shutdown or Close stopped
-	// waiting for the delivery: they run on, on the delivering goroutine,
-	// and nothing queued before is delivered after them.
+	// waiting for the delivery, each callback once: they run on, on the
+	// delivering goroutine, and nothing queued before is delivered after
+	// them.
 	ObservationsAbandoned uint64
 	// SessionHandlersAbandoned counts the calls of the session handlers
 	// (onConnect and onDisconnect, WithSessionHandler) that were still
@@ -713,24 +743,53 @@ type Stats struct {
 	// return.
 	SessionHandlersAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
-	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
+	// ocpp.AfterResponse that run (WithMaxAfterResponse),
+	// AfterResponseStarted how many have been registered in all, and
 	// AfterResponseRefused how many registrations were refused because the
-	// budget, or the station's share of it, was taken.
+	// budget, or the station's share of it, was taken. Nothing waits for
+	// these functions: those that run when Close returns run on.
 	AfterResponseRunning int
+	AfterResponseStarted uint64
 	AfterResponseRefused uint64
 	// DecisionsRunning is the number of decisions of the message authorizer
 	// about incoming messages that run, abandoned ones included;
 	// DecisionsRefused counts the incoming messages refused because none
-	// was free (WithMaxStations, an eighth per station), and
+	// was free (WithMaxStations, an eighth per station),
 	// DecisionsTimedOut those refused because the authorizer did not decide
-	// within the response timeout (ocpp.DecisionTimedOut).
-	DecisionsRunning  int
-	DecisionsRefused  uint64
-	DecisionsTimedOut uint64
+	// within the response timeout (ocpp.DecisionTimedOut), and
+	// DecisionsAbandoned those refused because their connection ended while
+	// the authorizer had not decided (ocpp.DecisionEnded). The decisions of
+	// the last two run on, holding their place, until they return.
+	DecisionsRunning   int
+	DecisionsRefused   uint64
+	DecisionsTimedOut  uint64
+	DecisionsAbandoned uint64
+	// AuthenticationsRunning is the number of calls of the Authenticator
+	// that have not returned, and AuthenticationsAbandoned counts the
+	// requests refused with HTTP 503 without its decision: it did not
+	// decide within WithHandshakeTimeout, or Shutdown or Close began, or
+	// the station left. Such a call runs on, holding its place in
+	// WithMaxStations, and its decision is ignored.
+	AuthenticationsRunning   int
+	AuthenticationsAbandoned uint64
+	// TLSHandshakesRunning is the number of TLS handshakes of Serve and
+	// ListenAndServe that have not returned, and TLSHandshakesAbandoned
+	// counts those whose connection was closed at WithHandshakeTimeout or
+	// by Shutdown or Close before they ended. A tls.Config callback that
+	// ignores its context runs on, holding its place, until it returns.
+	TLSHandshakesRunning   int
+	TLSHandshakesAbandoned uint64
+	// SendsDropped counts the incoming SENDs (OCPP 2.1) dropped because the
+	// station sent more than the incoming queue holds while a CALL of the
+	// server awaited its answer; each is logged at Warn with its action
+	// and message ID.
+	SendsDropped uint64
 }
 ```
 
 Stats are the server's own counts of what it bounds and drops (Server.Stats). They are kept by the library and do not depend on any callback of the application, so they stay accurate while an observation callback blocks.
+
+Each count of application code that runs (a gauge: Lingering, the Running fields) has a cumulative total next to it that keeps what the server stopped waiting for after that code has returned (the Abandoned fields, DecisionsTimedOut), or, for AfterResponse functions, which nothing waits for, how many started.
 
 ### type StatusError
 

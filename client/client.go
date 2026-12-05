@@ -78,7 +78,10 @@ type Client struct {
 	// after and decisions bound the AfterResponse functions and the
 	// decisions of the message authorizer on incoming messages.
 	after, decisions *engine.Limit
-	decisionTimeouts atomic.Uint64
+	// The counts of Stats (Stats documents each); stateDropped and
+	// stateAbandoned are guarded by mu.
+	decisionTimeouts, decisionsAbandoned, handlersAbandoned, sendsDropped atomic.Uint64
+	stateDropped, stateAbandoned                                          uint64
 	// redial is the back-off a redial loop finishes with after
 	// SetReconnect(nil); nil until then.
 	redial    *Reconnect
@@ -95,9 +98,9 @@ type Client struct {
 	// and the running delivery reports it after what precedes it.
 	events     []event
 	delivering bool
-	// quiet is closed when the last recorded event has been reported and
-	// nobody holds the token; nil while nothing is pending.
-	quiet chan struct{}
+	// inReport is set while the holder of the token reports an event:
+	// application code runs (Close counts it, stateAbandoned).
+	inReport bool
 	// reporting is set while a Connect reports Connecting before it dials:
 	// a Connect that finds it fails at once with ErrBusy instead of
 	// waiting for a dial that may wait for the state handler that called
@@ -112,8 +115,10 @@ const maxDecisions = 16
 
 // maxUndelivered bounds the events waiting to be reported while the state
 // handler or a connection metric does not return: a Connect that would add
-// to a full queue fails with ErrBusy, and the supervisor waits until it is
-// reported before it reports the next lost connection (or Close).
+// to a full queue fails with ErrBusy; an event recorded by the supervisor
+// or Close drops the oldest one waiting, which is counted
+// (Stats.StateChangesDropped). Nothing of the library waits for the state
+// handler.
 const maxUndelivered = 16
 
 // eventKind says what an event reports.
@@ -384,8 +389,10 @@ func (c *Client) State() ocpp.State {
 // registered with ocpp.AfterResponse are not waited for, and neither is a
 // state handler, a connection metric or another observation
 // (WithStateHandler, WithMetrics). A lost connection does not close it:
-// the client can connect again, by itself with WithReconnect; State and
-// Err say how it stands.
+// the client can connect again, by itself with WithReconnect, as soon as
+// the connection's reader, writer and pinger have returned, whether or not
+// a handler still runs on its dispatcher (Stats.HandlersAbandoned); State
+// and Err say how it stands.
 func (c *Client) Done() <-chan struct{} { return c.doneCh }
 
 // Err returns the error of the client's last state change, as
@@ -614,6 +621,10 @@ func (c *Client) dial(ctx context.Context) (*engine.Endpoint, ocpp.Version, erro
 		DecisionObserver:   c.o.decisionObserver,
 		DecisionBudget:     c.decisions.For(""),
 		DecisionTimeouts:   &c.decisionTimeouts,
+		DecisionsAbandoned: &c.decisionsAbandoned,
+		SecurityContext:    obsq.WithClass(context.Background(), obsq.Security()),
+		HandlersAbandoned:  &c.handlersAbandoned,
+		SendsDropped:       &c.sendsDropped,
 		AfterBudget:        c.after.For(""),
 		OnDone:             c.endpointDone,
 	})
@@ -628,9 +639,11 @@ func (c *Client) dial(ctx context.Context) (*engine.Endpoint, ocpp.Version, erro
 // supervise waits for the connection to end and, with WithReconnect,
 // redials until a connection opens or the client is closed.
 //
-// No application code runs on it: its observations are queued, and the
-// state changes are delivered from another goroutine (deliverAsync). Close
-// waits for it unless it dials (dialing).
+// No application code runs on it, and it waits for none: its observations
+// are queued, the state changes are delivered from another goroutine
+// (deliverAsync) and bounded by dropping the oldest (recordLocked), and the
+// end of a connection is the end of its I/O, whatever its handler does.
+// Close waits for it unless it dials (dialing).
 func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan struct{}) {
 	defer func() {
 		close(done)
@@ -640,17 +653,15 @@ func (c *Client) supervise(base context.Context, ep *engine.Endpoint, done chan 
 		c.mu.Unlock()
 	}()
 	for {
+		// The end of the connection's I/O, not of its dispatcher: a handler
+		// that still runs is not waited for. It is counted
+		// (Stats.HandlersAbandoned) and keeps Done open (endpointDone); a
+		// new connection has a dispatcher of its own.
 		select {
-		case <-ep.Done():
+		case <-ep.IODone():
 		case <-c.closeCh:
-			// Close has closed the connection; a handler that still runs
-			// is not waited for (Done is closed after it, by endpointDone).
+			// Close has closed the connection.
 			<-ep.IODone()
-			return
-		}
-		// While the state handler does not return, the changes it has not
-		// been told of are bounded: the loss is reported once they are.
-		if !c.waitReported() {
 			return
 		}
 		cause := ep.Err()
@@ -784,12 +795,20 @@ func (c *Client) setStateLocked(s ocpp.State, err error) {
 }
 
 // recordLocked appends ev to what is to be reported. The caller reports it
-// after releasing c.mu, with flush or deliverAsync.
+// after releasing c.mu, with flush or deliverAsync. When maxUndelivered
+// events wait already (the state handler or a connection metric does not
+// return), the oldest is dropped and counted: a state is a level, and the
+// latest is what the handler needs.
 func (c *Client) recordLocked(ev event) {
-	c.events = append(c.events, ev)
-	if c.quiet == nil {
-		c.quiet = make(chan struct{})
+	if len(c.events) >= maxUndelivered {
+		old := c.events[0]
+		c.events[0] = event{}
+		c.events = c.events[1:]
+		c.stateDropped++
+		c.log.Warn("state change not reported: the state handler or a connection metric is slower than the connection's state changes",
+			"dropped", describe(old), "count", c.stateDropped)
 	}
+	c.events = append(c.events, ev)
 }
 
 // flush reports the recorded events on the calling goroutine, unless a
@@ -838,8 +857,6 @@ func (c *Client) deliver() {
 		c.mu.Lock()
 		if len(c.events) == 0 {
 			c.delivering = false
-			close(c.quiet)
-			c.quiet = nil
 			c.mu.Unlock()
 			returned = true
 			return
@@ -847,8 +864,24 @@ func (c *Client) deliver() {
 		ev := c.events[0]
 		c.events[0] = event{}
 		c.events = c.events[1:]
+		c.inReport = true
 		c.mu.Unlock()
 		c.report(ev)
+		c.mu.Lock()
+		c.inReport = false
+		c.mu.Unlock()
+	}
+}
+
+// describe names what an event reports, for a log record.
+func describe(ev event) string {
+	switch ev.kind {
+	case eventConnect:
+		return "Metrics.OnConnect"
+	case eventDisconnect:
+		return "Metrics.OnDisconnect"
+	default:
+		return ev.state.String()
 	}
 }
 
@@ -875,24 +908,6 @@ func (c *Client) report(ev event) {
 		if h := c.o.stateHandler; h != nil {
 			hooks.Call(c.log, "state handler", func() { h(ev.state, ev.err) })
 		}
-	}
-}
-
-// waitReported waits, when maxUndelivered events wait to be reported,
-// until they are, or until Close. It reports false after Close.
-func (c *Client) waitReported() bool {
-	c.mu.Lock()
-	q := c.quiet
-	full := len(c.events) >= maxUndelivered
-	c.mu.Unlock()
-	if !full {
-		return true
-	}
-	select {
-	case <-q:
-		return true
-	case <-c.closeCh:
-		return false
 	}
 }
 
@@ -938,8 +953,9 @@ func (c *Client) Send(ctx context.Context, action string, req any) error {
 // dial runs the application's transport and TLS callbacks, and is not
 // waited for. It does not wait for application code: a handler that is
 // running, and so the dispatcher that runs it (Close may be called from
-// a handler), functions registered with ocpp.AfterResponse, the state
-// handler. The observations (metrics callbacks, the frame and decision
+// a handler), counted (Stats.HandlersAbandoned); functions registered
+// with ocpp.AfterResponse; the state handler, counted
+// (Stats.StateHandlersAbandoned). The observations (metrics callbacks, the frame and decision
 // observers, log records) queued before it returns are delivered before it
 // returns, within 500 ms: what is still queued then is dropped and counted
 // (Stats().ObservationsDropped), and a callback still running is not
@@ -970,6 +986,11 @@ func (c *Client) close(settle time.Duration) error {
 	c.mu.Lock()
 	if ep != nil && c.State() == ocpp.Connected {
 		c.recordLocked(event{kind: eventDisconnect, info: ep.Info()})
+	}
+	if c.inReport {
+		// The state handler or a connection metric runs; Closed is
+		// reported after it, and nothing waits for it.
+		c.stateAbandoned++
 	}
 	c.setStateLocked(ocpp.Closed, nil)
 	c.closeReturned = true
@@ -1038,11 +1059,16 @@ func checkHeader(name, value string) error {
 // of CALLs from the CSMS that have not started, waits until what is in
 // flight is done (the calls already made have their answers, the handlers
 // that have started have answered, and every queued frame, SENDs and
-// answers included, is written) or until ctx ends, and then closes like Close,
+// answers included, is written), until ctx ends, or until the response
+// timeout passes (WithResponseTimeout: an answer would come too late
+// after it; the wait is never unbounded), and then closes like Close,
 // delivering the observations within what remains of ctx and at most 500 ms.
-// It returns ctx.Err() when ctx ended first; the client is closed either way.
-// Called from a handler, it waits for that handler and so until ctx ends:
-// close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
+// It returns ctx.Err() when ctx ended first, and context.DeadlineExceeded
+// when the response timeout passed; the client is closed either way, and
+// a handler still running then is counted (Stats.HandlersAbandoned).
+// Called from a handler, it waits for that handler, and so until ctx ends
+// or the response timeout passes: close from a handler with Close, or with
+// Shutdown in ocpp.AfterResponse.
 func (c *Client) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
 	c.draining = true
@@ -1051,15 +1077,17 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	var err error
 	if ep != nil {
 		ep.Drain()
+		dctx, cancel := context.WithTimeout(ctx, c.o.responseTimeout)
 		t := time.NewTicker(2 * time.Millisecond)
 		for !ep.Idle() && ep.Err() == nil && err == nil {
 			select {
 			case <-t.C:
-			case <-ctx.Done():
-				err = ctx.Err()
+			case <-dctx.Done():
+				err = dctx.Err()
 			}
 		}
 		t.Stop()
+		cancel()
 	}
 	_ = c.close(obsq.BoundBy(ctx))
 	return err
