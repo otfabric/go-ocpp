@@ -22,8 +22,8 @@ is full; the message authorizer's decisions about incoming messages have a
 deadline and a budget; `AfterResponse` functions have a budget; a session
 is removed when its connection closes, and one whose application code
 still runs is counted against `WithMaxStations`; `Close` waits for no
-application code, and the server's `Shutdown` only for onDisconnect,
-within its context and the response timeout, counting a call it stops
+application code, and the server's `Shutdown` only for the session
+handlers, within its context and the response timeout, counting a call it stops
 waiting for. A response that arrives behind a full
 incoming queue is read, not reported as a timeout. New API: `Stats` and
 `WithMaxAfterResponse` on the client and the server,
@@ -74,23 +74,26 @@ says what to check.
   connection has closed. A session whose handler, onConnect or
   onDisconnect still runs after it ended, or that was replaced, counts
   against `WithMaxStations` until they return (`Stats().Lingering`).
-- `Server.Shutdown` waits for the connections to close, not for handlers
-  or onConnect; the drain of `Server.Shutdown` and `Session.Shutdown` ends
+- `Server.Shutdown` waits for the connections to close, not for handlers;
+  the drain of `Server.Shutdown` and `Session.Shutdown` ends
   at the response timeout at the latest.
 - `Server.Shutdown` now waits for the session handler within its context:
-  for the onDisconnect calls that run, those of the sessions it closed
-  included, until they return, ctx ends or the response timeout passes.
-  Each call still running then is counted once as abandoned (new
+  for the onConnect and onDisconnect calls that run, the onDisconnect of
+  the sessions it closed included, until they return, ctx ends or the
+  response timeout passes (never unbounded: `WithResponseTimeout` with
+  zero or a negative value means the default, 30 s). Each call still running then is counted once as abandoned (new
   `Stats().SessionHandlersAbandoned`) and runs on, and `Shutdown` returns
   an error that matches `ocpp.ErrClosed` and ctx's error
   (`context.DeadlineExceeded` when the response timeout passed first);
-  every error it returns now matches `ocpp.ErrClosed`. Called from
-  onDisconnect, `Shutdown` waits for that call too, until ctx ends or the
-  response timeout passes. `Server.Close` returns at once and counts each
-  onDisconnect call that runs, the one it is called from included.
+  every error it returns now matches `ocpp.ErrClosed`. Called from a
+  session handler, `Shutdown` waits for that call too, until ctx ends or
+  the response timeout passes. `Server.Close` returns at once and counts
+  each session handler call that runs, the one it is called from
+  included.
 - `Session.Done` is closed after the session no longer holds the server
   for its dispatcher: once it is, `Stats().Lingering` no longer counts the
-  session for its handlers.
+  session for its handlers. An onDisconnect that panics releases its
+  session (it no longer lingers).
 - `Client.Close` reports `Closed` to the state handler from a goroutine of
   the library and does not wait for it; it does not wait for a handler
   that runs, nor for a redial that is dialing. `Done` is closed by the last
@@ -174,8 +177,11 @@ Neither switches over `DecisionOutcome`.
   `TestServerCloseDropsQueuedObservations`. `e2e/teardown_test.go`:
   `TestShutdownBoundsTheWaitForOnDisconnect`,
   `TestShutdownWaitsForOnDisconnect`, `TestCloseCountsRunningOnDisconnect`,
-  `TestCloseFromOnDisconnectReturns`; `TestShutdownFromOnDisconnectReturns`
-  now expects the bounded wait and the count. `internal/obsq`: the queue and
+  `TestCloseFromOnDisconnectReturns`, `TestShutdownBoundsTheWaitForOnConnect`,
+  `TestShutdownWaitsForOnConnect`,
+  `TestPanickingOnDisconnectReleasesItsSession`;
+  `TestShutdownFromOnDisconnectReturns` now expects the bounded wait and
+  the count. `server`: `TestShutdownBoundsTheSessionHandlerWait`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except

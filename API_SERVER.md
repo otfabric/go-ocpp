@@ -65,7 +65,7 @@ type Stats struct {
     Sessions, Lingering                    int    // registered; ended with application code still running
     ObservationsDropped                    uint64 // observations the bounded queue could not hold, or left queued at Shutdown or Close
     ObservationsAbandoned                  uint64 // observation callbacks still running when Shutdown or Close stopped waiting
-    SessionHandlersAbandoned               uint64 // onDisconnect calls still running when Shutdown or Close stopped waiting
+    SessionHandlersAbandoned               uint64 // onConnect and onDisconnect calls still running when Shutdown or Close stopped waiting
     AfterResponseRunning                   int
     AfterResponseRefused                   uint64 // AfterResponse returned false (WithMaxAfterResponse)
     DecisionsRunning                       int    // the message authorizer's, abandoned ones included
@@ -268,7 +268,7 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
 | `WithAuthenticator(a)` | required, or `WithoutAuthentication()` | Decides before the upgrade |
 | `WithoutAuthentication()` | — | Accepts every identity: closed networks and tests only |
 | `WithTLS(cfg)` | none | TLS for `ListenAndServe` and `Serve` (profiles 2 and 3; `ClientAuth`, `ClientCAs` for 3), with handshakes counted and bounded in time; a mounted `Server`'s TLS is the application's |
-| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request, onDisconnect after onConnect has returned and the connection has closed. Neither holds up the server: the session is removed, and its end observed, when its connection closes. `Shutdown` does not wait for onConnect; it waits for onDisconnect within its context and the response timeout, and counts a call it stops waiting for (`Stats().SessionHandlersAbandoned`); a session whose onConnect or onDisconnect still runs after it ended counts against `WithMaxStations` (`Stats().Lingering`). An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
+| `WithSessionHandler(onConnect, onDisconnect)` | none | Session start; session end with nil (local Close or Shutdown), `ErrReplaced`, or the cause. Both run on the goroutine of the station's HTTP request, onDisconnect after onConnect has returned and the connection has closed. Neither holds up the server: the session is removed, and its end observed, when its connection closes. `Shutdown` waits for both within its context and the response timeout, and counts a call it stops waiting for (`Stats().SessionHandlersAbandoned`); a session whose onConnect or onDisconnect still runs after it ended counts against `WithMaxStations` (`Stats().Lingering`). An onConnect that does not return normally (a panic or `runtime.Goexit`) is recovered and logged (Error), and the session goes on; onDisconnect is not recovered by the server (the HTTP server that runs the request does that), and the session is already removed then |
 | `WithReplacePolicy(p)` | `ReplaceExisting` | Or `RejectNew` (HTTP 409) |
 | `WithMaxStations(n)` | 10 000 | Simultaneous sessions, lingering ones included (ended, application code still running), and requests waiting for the `Authenticator` (an eighth per source); then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed. Also the message authorizer's decisions in progress on incoming messages (an eighth per station); past it a message is refused at once (`DecisionTimedOut`) |
 | `WithMaxAfterResponse(n)` | 1024 (`DefaultMaxAfterResponse`) | Functions registered with `ocpp.AfterResponse` running at once, an eighth per station; past it `AfterResponse` returns false and the function does not run |
@@ -299,16 +299,18 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   queued or being written) is finished, ctx ends, or the response timeout
   passes. It then closes every session with status 1001 (going away) and
   waits until their connections have closed (within the bound of the
-  closing handshake) or ctx ends. It then waits for the calls of
-  onDisconnect that run, those of the sessions it closed included, until
-  they have returned, ctx ends, or the response timeout passes; each call
+  closing handshake) or ctx ends. It then waits for the calls of the
+  session handlers that run (onConnect, and onDisconnect, those of the
+  sessions it closed included), until they have returned, ctx ends, or
+  the response timeout passes (`WithResponseTimeout`; zero or negative
+  means the default, 30 s, so the wait is never unbounded); each call
   still running then is counted once as abandoned
   (`Stats().SessionHandlersAbandoned`) and runs on. The library cannot
-  tell the call it runs in: `Shutdown` called from onDisconnect waits for
-  that call too, until ctx ends or the response timeout passes, and counts
-  it (`Close` from onDisconnect returns at once). It does not wait for
-  other application code: a handler still running, and onConnect (which
-  may call `Shutdown`). What still runs is counted
+  tell the call it runs in: `Shutdown` called from a session handler waits
+  for that call too, until ctx ends or the response timeout passes, and
+  counts it (`Close` from a session handler returns at once). It does not
+  wait for other application code: a handler still running. What still
+  runs is counted
   (`Stats().Lingering`), and no goroutine of the library waits for it.
   The observations queued before it returns are delivered before it
   returns, within what remains of ctx and at most 500 ms; what is still
@@ -317,17 +319,17 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   `Stats().ObservationsAbandoned`). Observations of what
   happens afterwards (a refusal, a session that ends later) are delivered
   as before. It returns nil when the connections have closed and no call
-  of onDisconnect runs, and otherwise an error that matches
+  of a session handler runs, and otherwise an error that matches
   `ocpp.ErrClosed` and ctx's error (`context.DeadlineExceeded` when the
   response timeout passed first); the server is closed either way.
   `ListenAndServe` and `Serve` then return `ocpp.ErrClosed`.
 - `Close` closes at once, without waiting: frames still queued or being
   written are dropped, and it returns before the connections have closed
   (each session's `Done` says when its goroutines have returned). Each
-  call of onDisconnect that runs when it returns, the one it is called
-  from included, is counted as abandoned
-  (`Stats().SessionHandlersAbandoned`); those of the sessions it closes
-  start later. Observations still queued when it returns are dropped and counted
+  call of onConnect or onDisconnect that runs when it returns, the one it
+  is called from included, is counted as abandoned
+  (`Stats().SessionHandlersAbandoned`); the onDisconnect calls of the
+  sessions it closes start later. Observations still queued when it returns are dropped and counted
   (`Stats().ObservationsDropped`), a callback that runs is counted as
   abandoned (`Stats().ObservationsAbandoned`); those of the sessions' ends,
   later, are delivered. It is

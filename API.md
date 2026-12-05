@@ -444,8 +444,9 @@ fields into `ocpp201.CertificateHashDataType` and its siblings.
   limited (`WithMaxAfterResponse`), and a session whose handler,
   onConnect or onDisconnect still runs after it ended counts against
   `WithMaxStations` (`Stats().Lingering`). `Close` and `Shutdown` do not
-  wait for application code, except the server's `Shutdown` for
-  onDisconnect, within its context and the response timeout
+  wait for application code, except the server's `Shutdown` for the
+  session handlers (onConnect, onDisconnect), within its context and the
+  response timeout
   (`Stats().SessionHandlersAbandoned` counts the calls it stops waiting
   for); see [API_CLIENT.md](API_CLIENT.md#methods)
   and [API_SERVER.md](API_SERVER.md#sessions).

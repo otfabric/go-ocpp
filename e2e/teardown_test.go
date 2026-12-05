@@ -431,9 +431,9 @@ func TestShutdownBoundsTheWaitForOnDisconnect(t *testing.T) {
 	const stations, bound = 3, 200 * time.Millisecond
 	h := holdEnds(t, stations)
 	h.disconnect(t)
+	start := time.Now() // before the deadline is set
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
-	start := time.Now()
 	err := h.srv.Shutdown(ctx)
 	if !errors.Is(err, ocpp.ErrClosed) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown = %v, want ocpp.ErrClosed and context.DeadlineExceeded", err)
@@ -543,4 +543,114 @@ func TestCloseFromOnDisconnectReturns(t *testing.T) {
 		t.Fatalf("abandoned %d, want 1", n)
 	}
 	eventually(t, "no session to linger", func() bool { return srv.Stats().Lingering == 0 })
+}
+
+// heldStarts is a server whose onConnect is held until release, with
+// stations connected to it.
+type heldStarts struct {
+	srv                   *server.Server
+	sessions              []*server.Session
+	gate                  chan struct{}
+	entered, disconnected atomic.Int64
+}
+
+func holdStarts(t *testing.T, stations int) *heldStarts {
+	t.Helper()
+	h := &heldStarts{gate: make(chan struct{})}
+	srv, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
+		server.WithSessionHandler(func(*server.Session) { h.entered.Add(1); <-h.gate },
+			func(*server.Session, error) { h.disconnected.Add(1) }))
+	h.srv = srv
+	t.Cleanup(h.release) // before the server's Shutdown
+	for i := range stations {
+		id := fmt.Sprintf("SCH%d", i)
+		connect(t, station(t, base+id, client.WithInsecureTransport(), client.WithVersions(ocpp.V201)))
+		h.sessions = append(h.sessions, waitStation(t, srv, id))
+	}
+	eventually(t, "every onConnect to start", func() bool { return h.entered.Load() == int64(stations) })
+	return h
+}
+
+func (h *heldStarts) release() {
+	select {
+	case <-h.gate:
+	default:
+		close(h.gate)
+	}
+}
+
+// Shutdown waits for onConnect within ctx, as for onDisconnect: past it,
+// each call still running is counted once, as abandoned, and the error
+// matches ocpp.ErrClosed and ctx's error.
+func TestShutdownBoundsTheWaitForOnConnect(t *testing.T) {
+	noLeak(t)
+	const stations, bound = 3, 200 * time.Millisecond
+	h := holdStarts(t, stations)
+	start := time.Now() // before the deadline is set
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	err := h.srv.Shutdown(ctx)
+	if !errors.Is(err, ocpp.ErrClosed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want ocpp.ErrClosed and context.DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took < bound {
+		t.Fatalf("Shutdown returned after %v, before its context ended (%v)", took, bound)
+	}
+	if st := h.srv.Stats(); st.SessionHandlersAbandoned != stations || h.disconnected.Load() != 0 {
+		t.Fatalf("after Shutdown: abandoned %d, onDisconnect %d; want %d, 0", st.SessionHandlersAbandoned, h.disconnected.Load(), stations)
+	}
+	h.release()
+	eventually(t, "onDisconnect after each onConnect", func() bool {
+		return h.disconnected.Load() == stations && h.srv.Stats().Lingering == 0
+	})
+}
+
+// Shutdown closes the sessions and waits until their onConnect calls, and
+// then their onDisconnect calls, have returned; it then returns nil.
+func TestShutdownWaitsForOnConnect(t *testing.T) {
+	noLeak(t)
+	const stations = 3
+	h := holdStarts(t, stations)
+	res := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res <- h.srv.Shutdown(ctx)
+	}()
+	for _, sess := range h.sessions {
+		<-sess.Done() // closed by Shutdown; the dispatchers have returned
+	}
+	select {
+	case err := <-res:
+		t.Fatalf("Shutdown returned %v while onConnect ran", err)
+	default:
+	}
+	h.release()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	case <-time.After(isoBound):
+		t.Fatal("Shutdown did not return after onConnect did")
+	}
+	if st := h.srv.Stats(); h.disconnected.Load() != stations || st.Lingering != 0 || st.SessionHandlersAbandoned != 0 {
+		t.Fatalf("after Shutdown: onDisconnect %d, lingering %d, abandoned %d; want %d, 0, 0",
+			h.disconnected.Load(), st.Lingering, st.SessionHandlersAbandoned, stations)
+	}
+}
+
+// An onDisconnect that panics releases its session: none lingers.
+func TestPanickingOnDisconnectReleasesItsSession(t *testing.T) {
+	noLeak(t)
+	srv, base := csms(t, nil, server.WithHandler(ocpp.V16, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
+		server.WithSessionHandler(nil, func(*server.Session, error) { panic("from onDisconnect") }))
+	c := station(t, base+"S1", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	connect(t, c)
+	waitStation(t, srv, "S1")
+	_ = c.Close()
+	eventually(t, "the session to be released", func() bool {
+		st := srv.Stats()
+		return st.Sessions == 0 && st.Lingering == 0
+	})
 }

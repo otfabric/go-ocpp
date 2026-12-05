@@ -87,18 +87,18 @@ type Server struct {
 	listeners  []*http.Server
 	// active counts the ServeHTTP goroutines in the library's part of their
 	// work (admission, and the wait for a session's connection to close),
-	// which Shutdown waits for; not while they run onConnect, which
-	// Shutdown does not wait for, or onDisconnect (disconnecting).
+	// which Shutdown waits for; not while they run onConnect or
+	// onDisconnect (inHandler).
 	active int
 	// lingering counts the sessions that have ended (or were replaced)
 	// whose application code still runs: a handler on their dispatcher, or
 	// onConnect or onDisconnect on their ServeHTTP. They count against
 	// WithMaxStations until it returns.
 	lingering int
-	// disconnecting holds the sessions whose call of onDisconnect runs,
-	// which Shutdown waits for, and handlersAbandoned counts the calls it
-	// stopped waiting for (Stats.SessionHandlersAbandoned).
-	disconnecting     map[*Session]struct{}
+	// inHandler holds the sessions whose call of onConnect or onDisconnect
+	// runs, which Shutdown waits for, and handlersAbandoned counts the
+	// calls it stopped waiting for (Stats.SessionHandlersAbandoned).
+	inHandler         map[*Session]struct{}
 	handlersAbandoned uint64
 
 	// obs delivers the observations (Metrics, the frame and decision
@@ -196,7 +196,7 @@ func New(opts ...Option) (*Server, error) {
 	if d, ok := o.handlers[ocpp.V21]; ok {
 		hooks.CheckSendDispatcher(d, log)
 	}
-	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}, disconnecting: map[*Session]struct{}{},
+	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}, inHandler: map[*Session]struct{}{},
 		obs: q, after: engine.NewLimit(o.maxAfterResponse, shareOf(o.maxAfterResponse)), decisions: engine.NewLimit(o.maxStations, shareOf(o.maxStations))}, nil
 }
 
@@ -413,11 +413,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			inActive = true
 		}
 		<-sess.ep.IODone() // bounded: Close and the closing handshake
-		s.leaveFor(sess)
-		inActive = false
 		if s.o.onDisconnect != nil {
-			s.disconnected(sess) // and releases sess
+			s.leaveFor(sess)
+			inActive = false
+			s.disconnected(sess, sess.reported()) // and releases sess
 		} else {
+			s.leave()
+			inActive = false
 			s.release(sess)
 		}
 	}()
@@ -429,10 +431,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.o.metrics.OnConnect(info)
 	log.Info("station connected", "ocpp_version", v.String(), "session_id", sess.sessionID)
 	if s.o.onConnect != nil {
-		// Shutdown does not wait for onConnect: it may call Shutdown.
-		s.leave()
+		// Shutdown waits for onConnect within its bound, not as part of
+		// the library's work (active): it may call Shutdown.
+		s.leaveFor(sess)
 		inActive = false
-		s.connected(log, sess)
+		s.connected(log, sess, &inActive)
 	}
 }
 
@@ -459,44 +462,43 @@ func (s *Server) leave() {
 	s.mu.Unlock()
 }
 
-// leaveFor is leave at the end of sess, which also counts the call of
-// onDisconnect that follows as running, so that Shutdown, once active is 0,
-// finds every call it is to wait for.
+// leaveFor is leave before a call of a session handler for sess, which it
+// counts as running in the same step, so that Shutdown, which waits for
+// both, sees the goroutine in one of the two.
 func (s *Server) leaveFor(sess *Session) {
 	s.mu.Lock()
 	s.active--
-	if s.o.onDisconnect != nil {
-		s.disconnecting[sess] = struct{}{}
-	}
+	s.inHandler[sess] = struct{}{}
+	sess.abandoned = false
 	s.mu.Unlock()
 }
 
 // disconnected reports the end of sess to onDisconnect, and then, when the
 // call has returned (also by panic or runtime.Goexit), releases the hold
-// of the call on sess with its removal from disconnecting, so that a
-// Shutdown that sees no call running sees no lingering for it either.
-func (s *Server) disconnected(sess *Session) {
+// of the call on sess with its removal from inHandler, so that a Shutdown
+// that sees no call running sees no lingering for it either.
+func (s *Server) disconnected(sess *Session, cause error) {
 	defer func() {
 		s.mu.Lock()
-		delete(s.disconnecting, sess)
+		delete(s.inHandler, sess)
 		s.releaseLocked(sess)
 		s.mu.Unlock()
 	}()
-	s.o.onDisconnect(sess, sess.reported())
+	s.o.onDisconnect(sess, cause)
 }
 
-// abandonHandlers counts the calls of onDisconnect that still run as
-// abandoned, each call once, and returns how many still run.
+// abandonHandlers counts the calls of the session handlers that still run
+// as abandoned, each call once, and returns how many still run.
 func (s *Server) abandonHandlers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for sess := range s.disconnecting {
+	for sess := range s.inHandler {
 		if !sess.abandoned {
 			sess.abandoned = true
 			s.handlersAbandoned++
 		}
 	}
-	return len(s.disconnecting)
+	return len(s.inHandler)
 }
 
 // await waits until done, called with s.mu held, reports true, or ctx ends.
@@ -676,9 +678,17 @@ func (s *Server) isClosing() bool {
 // does not return normally is logged, like a handler: a panic is recovered,
 // and after runtime.Goexit the session goes on, with its end reported by
 // the deferred code of ServeHTTP.
-func (s *Server) connected(log *slog.Logger, sess *Session) {
+func (s *Server) connected(log *slog.Logger, sess *Session, inActive *bool) {
 	returned := false
 	defer func() {
+		// The goroutine goes back to the library's work (the wait for the
+		// connection to close) in the same step, so that Shutdown sees it
+		// in one of the two.
+		s.mu.Lock()
+		delete(s.inHandler, sess)
+		s.active++
+		s.mu.Unlock()
+		*inActive = true
 		if r := recover(); r != nil {
 			log.Error("session handler panic", "session_id", sess.sessionID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 		} else if !returned {
@@ -814,18 +824,19 @@ func (s *Server) Serve(ln net.Listener) error {
 // status 1001 (going away) and waits until their connections have closed
 // (within the bound of the closing handshake) or ctx ends.
 //
-// It then waits for the calls of onDisconnect (WithSessionHandler) that
-// run, those of the sessions it closed included, until they have returned
-// or ctx ends or the response timeout passes. Each call still running then
-// is counted as abandoned (Stats.SessionHandlersAbandoned), once, and runs
-// on. The library cannot tell the call it runs in: called from
-// onDisconnect, Shutdown waits for that call too, and so until ctx ends or
-// the response timeout passes, and counts it; Close from onDisconnect
-// returns at once.
+// It then waits for the calls of the session handlers (onConnect and
+// onDisconnect, WithSessionHandler) that run, the onDisconnect of the
+// sessions it closed included, until they have returned or ctx ends or the
+// response timeout passes (WithResponseTimeout; it is never unbounded).
+// Each call still running then is counted as abandoned
+// (Stats.SessionHandlersAbandoned), once, and runs on. The library cannot
+// tell the call it runs in: called from a session handler, Shutdown waits
+// for that call too, and so until ctx ends or the response timeout passes,
+// and counts it; Close from a session handler returns at once.
 //
 // It does not wait for other application code: a handler that is still
-// running, and onConnect (which may call Shutdown). What still runs is
-// counted (Stats.Lingering) and no goroutine of the library waits for it.
+// running. What still runs is counted (Stats.Lingering) and no goroutine
+// of the library waits for it.
 // The observations (Metrics, the frame and decision observers, log
 // records) queued before it returns are delivered before it returns,
 // within what remains of ctx and at most 500 ms: what is still queued then
@@ -834,8 +845,8 @@ func (s *Server) Serve(ln net.Listener) error {
 // observations of what happens afterwards (a refusal, a session that ends
 // later) are delivered as before.
 //
-// It returns nil when the connections have closed and no call of
-// onDisconnect runs. Otherwise it returns an error that matches
+// It returns nil when the connections have closed and no call of a
+// session handler runs. Otherwise it returns an error that matches
 // ocpp.ErrClosed and ctx's error, or context.DeadlineExceeded when the
 // response timeout passed first; the server is closed either way.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -858,7 +869,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err == nil {
 		hctx, cancel := context.WithTimeout(ctx, s.o.responseTimeout)
 		// A call that returns as the wait ends is not abandoned.
-		if werr := s.await(hctx, func() bool { return len(s.disconnecting) == 0 }); werr != nil && s.abandonHandlers() > 0 {
+		if werr := s.await(hctx, func() bool { return s.active == 0 && len(s.inHandler) == 0 }); werr != nil && s.abandonHandlers() > 0 {
 			err = werr
 		}
 		cancel()
@@ -877,10 +888,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // connections close when their closing handshakes have ended (within 10 s
 // each), and a session's goroutines return then, its dispatcher with the
 // handler it runs; each session's Done says when. Shutdown waits for the
-// connections and onDisconnect, not for the handlers. Close does not wait
-// for onDisconnect: each call that runs when it returns is counted as
-// abandoned (Stats.SessionHandlersAbandoned), the call Close is made from
-// included; the calls for the sessions it closes start later and are not.
+// connections and the session handlers, not for the handlers. Close does
+// not wait for the session handlers: each call of onConnect or
+// onDisconnect that runs when it returns is counted as abandoned
+// (Stats.SessionHandlersAbandoned), the call Close is made from included;
+// the onDisconnect calls for the sessions it closes start later and are
+// not.
 // Close does not wait for the observations either: those still queued
 // when it returns are dropped and counted (Stats.ObservationsDropped), and
 // a callback that runs is counted as abandoned
@@ -915,7 +928,8 @@ type Session struct {
 	holds      int
 	lingering  bool
 	// abandoned is set when a Shutdown or Close stopped waiting for the
-	// call of onDisconnect for this session (Server.abandonHandlers).
+	// call of a session handler that runs for this session
+	// (Server.abandonHandlers), and cleared when the next starts.
 	abandoned bool
 }
 

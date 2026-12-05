@@ -449,9 +449,11 @@ func TestServerCloseTwiceAndConcurrently(t *testing.T) {
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown after Close: %v", err)
 	}
-	if st := srv.Stats(); ended.Load() != stations || st.Lingering != 0 || st.SessionHandlersAbandoned != 0 {
-		t.Fatalf("after Shutdown: the session handler was called %d times, lingering %d, abandoned %d; want %d, 0, 0",
-			ended.Load(), st.Lingering, st.SessionHandlersAbandoned, stations)
+	// A concurrent Close may count an onDisconnect that ran then
+	// (SessionHandlersAbandoned); Shutdown has waited for every one.
+	if st := srv.Stats(); ended.Load() != stations || st.Lingering != 0 {
+		t.Fatalf("after Shutdown: the session handler was called %d times, lingering %d; want %d, 0",
+			ended.Load(), st.Lingering, stations)
 	}
 	for i := range 2 {
 		if err := srv.Close(); err != nil {

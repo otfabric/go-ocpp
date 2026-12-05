@@ -26,10 +26,11 @@ type Stats struct {
 	// waiting for the delivery: they run on, on the delivering goroutine,
 	// and nothing queued before is delivered after them.
 	ObservationsAbandoned uint64
-	// SessionHandlersAbandoned counts the calls of onDisconnect
-	// (WithSessionHandler) that were still running when Shutdown or Close
-	// stopped waiting for them, each call once: they run on, and the
-	// session counts as Lingering until they return.
+	// SessionHandlersAbandoned counts the calls of the session handlers
+	// (onConnect and onDisconnect, WithSessionHandler) that were still
+	// running when Shutdown or Close stopped waiting for them, each call
+	// once: they run on, and the session counts as Lingering until they
+	// return.
 	SessionHandlersAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
 	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
