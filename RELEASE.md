@@ -88,16 +88,17 @@ says what to check.
   has its connection closed with 1008.
 
 Consumer assessment (the organisation's dependants, read at their default
-branches): ocppctl (`github.com/otfabric/go-ocpp` v0.7.1) sets a frame
+branches): ocppctl (v0.6.3, on `github.com/otfabric/go-ocpp` v0.7.1) sets a frame
 observer and a logger for its traces, client metrics for `OnConnect` only
 (unchanged: reported in order with the state changes), a state handler that
 does not depend on `Closed`, `server.WithSessionHandler`,
 `WithIncomingRateLimit` and `AfterResponse` functions that only enqueue
 work. It needs no code change; its trace lines may now be written after the
 result of the command they belong to. ocpp-interop's go-ocpp adapter
-(`own/go-ocpp`, v0.6.0) builds its events from a frame observer and
-`OnProtocolError`, and records what it sent in a call interceptor (not
-affected). Its frame events are now emitted from the delivery goroutine,
+(`own/go-ocpp`; ocpp-interop v0.10.3, on v0.7.1) builds its events from a
+frame observer and `OnProtocolError`, and records what it sent in a call
+interceptor (not affected); its session handler reports connects and
+closes (unchanged: run by the server as before). Its frame events are now emitted from the delivery goroutine,
 possibly after the result document of the call they belong to; within the
 queue the frame observer and `OnProtocolError` keep their order. Its
 scenario results should be re-run against v0.8.0 before its pin moves.
