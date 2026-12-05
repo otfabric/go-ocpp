@@ -23,8 +23,9 @@ an error a handler returns run under the handler's containment. A station
 that streams SENDs while the CSMS awaits an answer no longer loses its
 connection: SENDs past the incoming queue are dropped and counted. The
 reports of refusals made before the `Authenticator` are counted instead of
-queued past a share per source, and security facts have places of their
-own in the observation queue. `Server.Close` waits for the connections to
+queued past a share per source, and security facts have places, a
+delivering goroutine and a loss counter of their own in the observation
+queue (otfabric/engineering OBS-R03, ahead of policy 1.11). `Server.Close` waits for the connections to
 close, within the bound of the closing handshake, which is now bounded
 for every client transport. New API: fields of `client.Stats` and
 `server.Stats`. No dependency changes; the policy pin is unchanged.
@@ -112,17 +113,29 @@ has examples.
   notices: code that called `Close` on a hot path expecting it to return
   at once.
 - **Observation classes.** Before: every observation took any place of
-  the one queue (1024 entries, 4 MiB). Now: the last 32 places (and 128
-  KiB) are kept for security facts (decision observations, the
+  the one queue (1024 entries, 4 MiB), and one goroutine delivered them
+  all, one at a time. Now: security facts (decision observations, the
   `Metrics.OnConnectFailed` reports and log records of authentication
-  refusals, the log records of refused messages), and the reports of a
+  refusals, the log records of refused messages) are delivered by a
+  goroutine of their own, so that a callback blocked on an ordinary
+  observation does not hold them up; the last 32 places (and 128 KiB) are
+  kept for them; and their losses are counted apart
+  (`Stats().SecurityObservationsDropped`; the "observations dropped"
+  record says `security=true`). The order between security facts and the
+  other observations is not kept, and a `Metrics` implementation may be
+  called on both goroutines at once (`OnConnectFailed` for a station that
+  reached the `Authenticator`, beside the other callbacks). The reports of a
   refusal made before the `Authenticator` (no or an invalid identity, a
   foreign Origin, the `Authenticator`'s budget, a failed TLS handshake)
   hold at most an eighth of the queue per source and reason: past it they
   are counted (`Stats().ObservationsCoalesced`), not queued, and a Warn
   record says how many, with the source and reason, once none of them is
-  queued any more. Who notices: a consumer of `OnConnectFailed` that
-  counted every refused request of a flood; it now counts them from
+  queued any more. Who notices: a `Metrics` implementation that is not
+  safe for concurrent use (one written for v0.8.x, which called it one
+  call at a time; earlier versions called it concurrently too); a
+  consumer that relied on a decision being observed after the metrics of
+  the same message; a consumer of `OnConnectFailed` that counted every
+  refused request of a flood, which now counts them from
   `ObservationsCoalesced` and that record.
 - **`ObservationsAbandoned` counts a callback once.** Before: each call of
   `Close` or `Shutdown` that found the same callback running counted it
@@ -181,10 +194,11 @@ scenario results should be re-run against v0.9.0 before its pin moves.
 - `server.Stats`: `HandlersAbandoned`, `ConnectionsAbandoned`,
   `ObservationsCoalesced`, `AfterResponseStarted`, `DecisionsAbandoned`,
   `AuthenticationsRunning`, `AuthenticationsAbandoned`,
-  `TLSHandshakesRunning`, `TLSHandshakesAbandoned`, `SendsDropped`.
+  `TLSHandshakesRunning`, `TLSHandshakesAbandoned`, `SendsDropped`,
+  `SecurityObservationsDropped`.
 - `client.Stats`: `HandlersAbandoned`, `StateHandlersAbandoned`,
   `StateChangesDropped`, `AfterResponseStarted`, `DecisionsAbandoned`,
-  `SendsDropped`.
+  `SendsDropped`, `SecurityObservationsDropped`.
 
 ### Corrections to the v0.8.0 notes
 
@@ -227,7 +241,13 @@ Each fails at v0.8.1 (run there with stubs for the new `Stats` fields and
   SEND handler until the CALLs are done, so that it no longer depends on
   load (closed with 1008 at v0.8.1).
 - `e2e/securityfacts_test.go`: `TestRefusalFloodKeepsAuthenticationRefusals`
-  (the station's refusal is never delivered).
+  (OBS-R03: with the ordinary consumer blocked and a flood of requests
+  without an identity, another station's authentication refusal is still
+  admitted and delivered; at v0.8.1 it is never delivered).
+  `internal/obsq`: `TestSecurityFactsBesideBlockedOrdinaryConsumer`
+  (OBS-R03, deterministic: an ordinary flood with the ordinary consumer
+  blocked; security facts are admitted and delivered, and their losses
+  counted apart).
 - `internal/engine`: `TestIncomingOverflowWhileAwaiting` and
   `TestIncomingOverflowBoundedInBytes` (replacing
   `TestIncomingOverflowWhileAwaitingClosesConnection`): a CALL past the

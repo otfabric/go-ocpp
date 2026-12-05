@@ -203,10 +203,12 @@ type Decision struct {
 // DecisionObserver receives every decision of the decision points of a
 // client or server (WithDecisionObserver), allowed ones included. It is
 // called after the decision, on the goroutine of the client or server that
-// delivers the observations from a bounded queue, like Metrics: never on
-// the goroutine that decided, which does not wait for it. What does not
-// fit the queue is dropped and counted (the client's and server's Stats),
-// and the next delivery logs how many.
+// delivers the security facts from a bounded queue, in order, one at a
+// time: never on the goroutine that decided, which does not wait for it,
+// and not behind the ordinary observations, so a Metrics callback or frame
+// observer that blocks does not hold it up. What does not fit the queue is
+// dropped and counted (the client's and server's Stats,
+// SecurityObservationsDropped), and the next delivery logs how many.
 //
 // It cannot change an outcome: the decision is taken before it is called,
 // and one that panics is recovered and logged. The Decision is the

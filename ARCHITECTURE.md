@@ -620,8 +620,10 @@ if ok {
 - **Observations off the workers.** Metrics, frame observers, decision
   observers and the logger are wrapped in `internal/obsq` when set: each
   observation is posted to one bounded queue per client or server (1024
-  entries, 4 MiB) and delivered in order by one goroutine of the library,
-  which exists only while there is something to deliver. What does not fit
+  entries, 4 MiB) in two lanes, security facts and the rest, each
+  delivered in order by a goroutine of the library that exists only while
+  there is something to deliver (OBS-R03: a blocked ordinary consumer
+  does not hold up security facts). What does not fit
   is dropped and counted (`Stats().ObservationsDropped`), and the next
   delivery logs the gap. Each observation has a class: the last 32 places
   are kept for security facts (decisions, authentication results, refused

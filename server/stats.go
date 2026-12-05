@@ -36,6 +36,12 @@ type Stats struct {
 	// Shutdown or Close stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// SecurityObservationsDropped counts the security facts among them
+	// (decision observations, authentication results, the log records of
+	// refused messages): they have a lane of the queue, and 32 places of
+	// it, of their own, so they are lost only when more of them wait than
+	// the queue holds.
+	SecurityObservationsDropped uint64
 	// ObservationsCoalesced counts the reports of refused connections
 	// (Metrics.OnConnectFailed and their log records) that were counted
 	// instead of queued: those of a refusal before the Authenticator (no
@@ -106,25 +112,26 @@ func (s *Server) Stats() Stats {
 	sessions, lingering, abandoned, conns, deciding := len(s.sessions), s.lingering, s.handlersAbandoned, s.connsAbandoned, s.deciding
 	s.mu.Unlock()
 	return Stats{
-		Sessions:                 sessions,
-		Lingering:                lingering,
-		HandlersAbandoned:        s.dispatchAbandoned.Load(),
-		ConnectionsAbandoned:     conns,
-		ObservationsAbandoned:    s.obs.Abandoned(),
-		ObservationsDropped:      s.obs.Dropped(),
-		ObservationsCoalesced:    s.obs.Coalesced(),
-		SessionHandlersAbandoned: abandoned,
-		AfterResponseRunning:     s.after.Running(),
-		AfterResponseStarted:     s.after.Acquired(),
-		AfterResponseRefused:     s.after.Refused(),
-		DecisionsRunning:         s.decisions.Running(),
-		DecisionsRefused:         s.decisions.Refused(),
-		DecisionsTimedOut:        s.decisionTimeouts.Load(),
-		DecisionsAbandoned:       s.decisionsAbandoned.Load(),
-		AuthenticationsRunning:   deciding,
-		AuthenticationsAbandoned: s.authAbandoned.Load(),
-		TLSHandshakesRunning:     int(s.tlsRunning.Load()),
-		TLSHandshakesAbandoned:   s.tlsAbandoned.Load(),
-		SendsDropped:             s.sendsDropped.Load(),
+		Sessions:                    sessions,
+		Lingering:                   lingering,
+		HandlersAbandoned:           s.dispatchAbandoned.Load(),
+		ConnectionsAbandoned:        conns,
+		ObservationsAbandoned:       s.obs.Abandoned(),
+		ObservationsDropped:         s.obs.Dropped(),
+		SecurityObservationsDropped: s.obs.SecurityDropped(),
+		ObservationsCoalesced:       s.obs.Coalesced(),
+		SessionHandlersAbandoned:    abandoned,
+		AfterResponseRunning:        s.after.Running(),
+		AfterResponseStarted:        s.after.Acquired(),
+		AfterResponseRefused:        s.after.Refused(),
+		DecisionsRunning:            s.decisions.Running(),
+		DecisionsRefused:            s.decisions.Refused(),
+		DecisionsTimedOut:           s.decisionTimeouts.Load(),
+		DecisionsAbandoned:          s.decisionsAbandoned.Load(),
+		AuthenticationsRunning:      deciding,
+		AuthenticationsAbandoned:    s.authAbandoned.Load(),
+		TLSHandshakesRunning:        int(s.tlsRunning.Load()),
+		TLSHandshakesAbandoned:      s.tlsAbandoned.Load(),
+		SendsDropped:                s.sendsDropped.Load(),
 	}
 }

@@ -37,7 +37,7 @@ func TestPostDropsAndAnnounces(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	note := func(s string) { mu.Lock(); seen = append(seen, s); mu.Unlock() }
-	q.OnDrop = func(n uint64) { note("dropped") }
+	q.OnDrop = func(n uint64, _ bool) { note("dropped") }
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	if !q.Post("block", 0, func() { close(entered); <-release }) {
@@ -330,7 +330,7 @@ func (*levelHandler) root(t *testing.T, l *slog.Logger) *root {
 func TestSettle(t *testing.T) {
 	q := New()
 	var announced atomic.Int64
-	q.OnDrop = func(uint64) { announced.Add(1) }
+	q.OnDrop = func(uint64, bool) { announced.Add(1) }
 	if n := q.Settle(time.Hour); n != 0 {
 		t.Fatalf("Settle of an idle queue dropped %d", n)
 	}
@@ -595,4 +595,69 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+// OBS-R03: with the ordinary consumer blocked and a flood of ordinary
+// observations filling their part of the queue, security facts are still
+// admitted and delivered, on a goroutine of their own. Their losses, when
+// more of them wait than the queue holds, are counted apart, announced as
+// security facts, and counted by Settle as well.
+func TestSecurityFactsBesideBlockedOrdinaryConsumer(t *testing.T) {
+	q := New()
+	var mu sync.Mutex
+	var drops []bool
+	q.OnDrop = func(_ uint64, security bool) { mu.Lock(); drops = append(drops, security); mu.Unlock() }
+	ordinary, releaseOrdinary := make(chan struct{}), make(chan struct{})
+	q.Post("ordinary", 0, func() { close(ordinary); <-releaseOrdinary })
+	<-ordinary
+	for range 2 * MaxItems {
+		q.Post("ordinary", 0, func() {})
+	}
+	if q.Dropped() == 0 || q.SecurityDropped() != 0 {
+		t.Fatalf("after the flood: Dropped %d, SecurityDropped %d; want some and 0", q.Dropped(), q.SecurityDropped())
+	}
+	var delivered atomic.Int64
+	for i := range Reserved {
+		if !q.PostAs(Security(), "security", 0, func() { delivered.Add(1) }) {
+			t.Fatalf("security fact %d not admitted while the ordinary consumer is blocked", i)
+		}
+	}
+	eventually(t, "the security facts to be delivered while the ordinary consumer is blocked", func() bool {
+		return delivered.Load() == Reserved
+	})
+
+	// The security consumer blocked too: past the reserved places the
+	// security facts are dropped, and counted apart.
+	security, releaseSecurity := make(chan struct{}), make(chan struct{})
+	q.PostAs(Security(), "security", 0, func() { close(security); <-releaseSecurity })
+	<-security
+	for range Reserved + 1 {
+		q.PostAs(Security(), "security", 0, func() {})
+	}
+	if n := q.SecurityDropped(); n != 1 {
+		t.Fatalf("SecurityDropped %d, want 1", n)
+	}
+	close(releaseSecurity)
+	eventually(t, "the security lane to deliver what it holds", func() bool { return q.Delivered() == 2*Reserved+1 })
+	mu.Lock()
+	if len(drops) != 1 || !drops[0] {
+		t.Fatalf("drop announcements %v, want one of security facts", drops)
+	}
+	mu.Unlock()
+
+	// Settle drops what both lanes hold, counting the security facts apart,
+	// and each blocked callback as abandoned.
+	security, releaseSecurity = make(chan struct{}), make(chan struct{})
+	q.PostAs(Security(), "security", 0, func() { close(security); <-releaseSecurity })
+	<-security
+	q.PostAs(Security(), "security", 0, func() {})
+	if n := q.Settle(0); n != MaxItems-Reserved+1 {
+		t.Fatalf("Settle dropped %d, want %d", n, MaxItems-Reserved+1)
+	}
+	if q.SecurityDropped() != 2 || q.Abandoned() != 2 {
+		t.Fatalf("after Settle: SecurityDropped %d, Abandoned %d; want 2 and 2", q.SecurityDropped(), q.Abandoned())
+	}
+	close(releaseSecurity)
+	close(releaseOrdinary)
+	eventually(t, "the queue to be idle", q.Idle)
 }

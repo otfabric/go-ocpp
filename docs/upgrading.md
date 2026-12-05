@@ -33,7 +33,10 @@ What changed:
 - Reports of refusals made before the `Authenticator` are counted
   (`Stats().ObservationsCoalesced`) instead of queued past an eighth of
   the observation queue per source and reason; security facts have 32
-  places of their own (OBSERVABILITY.md, What can be lost).
+  places, a delivering goroutine and a loss counter
+  (`Stats().SecurityObservationsDropped`) of their own (OBSERVABILITY.md,
+  What can be lost). A `Metrics` implementation may be called on two
+  goroutines at once.
 - `client.Stats` and `server.Stats` gain fields.
 
 What to do:
@@ -106,6 +109,18 @@ What to do:
 - A SEND handler that may fall behind a peer's SEND stream while this end
   awaits an answer: watch `Stats().SendsDropped`, and make the handler
   hand the work off instead of doing it inline.
+- A `Metrics` implementation that relied on being called one call at a
+  time (v0.8.x): make it safe for concurrent use, as before v0.8.0.
+
+  ```go
+  type counts struct {
+  	ocpp.NopMetrics
+  	refused atomic.Uint64
+  }
+
+  func (c *counts) OnConnectFailed(ocpp.ConnInfo, error) { c.refused.Add(1) }
+  ```
+
 - A consumer of `Metrics.OnConnectFailed` that counted every refused
   request: add `Stats().ObservationsCoalesced`, and read the Warn record
   "connection refusals not reported one by one" for the source.

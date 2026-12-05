@@ -196,8 +196,9 @@ For both:
 - Every decision is reported to `WithDecisionObserver` (`ocpp.Decision`)
   and logged ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)),
   through the bounded queue of observations, in places that ordinary
-  observations and floods of early refusals cannot take; what is lost
-  anyway is counted ([OBSERVABILITY.md](OBSERVABILITY.md#what-can-be-lost)).
+  observations and floods of early refusals cannot take, by a goroutine
+  that a blocked ordinary consumer does not hold up (OBS-R03); what is
+  lost anyway is counted apart (`Stats().SecurityObservationsDropped`) ([OBSERVABILITY.md](OBSERVABILITY.md#what-can-be-lost)).
 
 To end a grant: close the session (`Server.Station(id).Close()`); the
 station must then be admitted again. A message authorizer that consults

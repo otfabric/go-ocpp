@@ -722,6 +722,12 @@ type Stats struct {
 	// Shutdown or Close stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// SecurityObservationsDropped counts the security facts among them
+	// (decision observations, authentication results, the log records of
+	// refused messages): they have a lane of the queue, and 32 places of
+	// it, of their own, so they are lost only when more of them wait than
+	// the queue holds.
+	SecurityObservationsDropped uint64
 	// ObservationsCoalesced counts the reports of refused connections
 	// (Metrics.OnConnectFailed and their log records) that were counted
 	// instead of queued: those of a refusal before the Authenticator (no

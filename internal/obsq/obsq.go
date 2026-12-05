@@ -4,26 +4,30 @@
 // a FrameObserver, a DecisionObserver, the Logger) off the goroutines that
 // observe them: a connection's reader, writer, pinger and dispatcher, the
 // goroutines that accept and refuse connections, the client's supervisor.
-// Those post an observation to a bounded queue and go on; one goroutine of
-// the library delivers the queue in order, and the application code runs
-// there only. An observation that does not fit is dropped and counted, and
-// the next delivery announces the gap (Queue.OnDrop). A callback that
-// blocks holds the delivering goroutine only: the queue fills, and what
-// follows is dropped and counted, never waited for (otfabric/engineering
+// Those post an observation to a bounded queue and go on; goroutines of
+// the library deliver it, and the application code runs there only. An
+// observation that does not fit is dropped and counted, and the next
+// delivery announces the gap (Queue.OnDrop). A callback that blocks holds
+// the delivering goroutine only: the queue fills, and what follows is
+// dropped and counted, never waited for (otfabric/engineering
 // concurrency.md, "Observational": bounded asynchronous delivery).
 //
-// Two kinds of observation have a part of the queue of their own (PostAs).
 // Security facts (a station's authentication refused, a decision of a
-// decision point) may take the last Reserved places, which nothing else
-// takes, so that a flood of other observations does not crowd them out.
-// The reports of a refusal made before the station is authenticated are
-// counted, not queued, once those of one source and kind fill Share
-// places (Coalesced): one source cannot fill the queue with them, and the
+// decision point, a message refused) are kept apart from the rest
+// (otfabric/engineering OBS-R03, security-event admission capacity). They
+// go to a lane of their own, delivered in order by a goroutine of its own,
+// so that a callback that blocks on an ordinary observation does not hold
+// them up; they may take the last Reserved places of the queue, which
+// nothing else takes, so that a flood of other observations does not crowd
+// them out; and their losses are counted apart (SecurityDropped). The
+// reports of a refusal made before the station is authenticated are
+// counted, not queued, once those of one source and kind fill Share places
+// (Coalesced): one source cannot fill the queue with them, and the
 // delivering goroutine announces how many it did not queue (OnCoalesce).
 //
-// The delivering goroutine exists only while there is something to
-// deliver: it starts with the first observation posted to an empty queue
-// and ends once the queue is empty. Nothing is allocated, and no goroutine
+// The delivering goroutine of a lane exists only while there is something
+// to deliver: it starts with the first observation posted to the empty
+// lane and ends once the lane is empty. Nothing is allocated, and no goroutine
 // started, for an observation that is not configured: the wrappers return
 // nil, or ocpp.NopMetrics{}, for what is unset.
 package obsq
@@ -81,42 +85,55 @@ func Refusal(source, kind string) Class { return Class{key: Key{Source: source, 
 // itemSize is the size counted for an observation without a payload.
 const itemSize = 64
 
-// Queue is a bounded queue of observations and the goroutine that delivers
-// them. The zero value is not usable; use New.
+// Queue is a bounded queue of observations and the goroutines that deliver
+// them: one lane for ordinary observations and one for security facts,
+// each delivered in order by a goroutine of its own, so that a callback
+// that blocks on one lane holds up nothing on the other. The zero value is
+// not usable; use New.
 type Queue struct {
-	mu          sync.Mutex
-	items       []item
-	bytes       int
-	running     bool
-	idle        chan struct{} // closed when the delivering goroutine ends
-	unannounced uint64
+	mu    sync.Mutex
+	lanes [2]lane // ordinary, security
+	bytes int     // of both lanes
 
 	// shares counts the queued observations of each Key, and coalesced
 	// those of each Key that were not queued since; announce holds the
 	// counts to announce (OnCoalesce), of the keys none of whose reports
-	// is queued any more.
+	// is queued any more. Refusal reports are ordinary observations.
 	shares    map[Key]int
 	coalesced map[Key]uint64
 	announce  []coalescedReports
 
-	dropped     atomic.Uint64
-	delivered   atomic.Uint64
-	abandoned   atomic.Uint64
-	notQueued   atomic.Uint64
-	seq         atomic.Uint64 // numbers the callbacks run
-	current     atomic.Uint64 // the number of the callback that runs; 0 when none
-	lastAbandon atomic.Uint64 // the number of the callback last counted as abandoned
+	dropped         atomic.Uint64
+	securityDropped atomic.Uint64
+	delivered       atomic.Uint64
+	abandoned       atomic.Uint64
+	notQueued       atomic.Uint64
+	seq             atomic.Uint64 // numbers the callbacks run
 
-	// OnDrop, when set, is called on the delivering goroutine, before the
-	// next observation, with the number dropped since the last call.
-	OnDrop func(n uint64)
-	// OnCoalesce, when set, is called on the delivering goroutine, before
-	// the next observation, with the number of refusal reports of k that
-	// were counted and not queued, once none of k is queued any more.
+	// OnDrop, when set, is called on the delivering goroutine of a lane,
+	// before its next observation, with the number of that lane dropped
+	// since the last call, and whether they were security facts.
+	OnDrop func(n uint64, security bool)
+	// OnCoalesce, when set, is called on the delivering goroutine of the
+	// ordinary lane, before the next observation, with the number of
+	// refusal reports of k that were counted and not queued, once none of
+	// k is queued any more.
 	OnCoalesce func(k Key, n uint64)
 	// OnPanic, when set, is called on the delivering goroutine when the
 	// callback named what panicked, with the value and the stack.
 	OnPanic func(what string, v any, stack []byte)
+}
+
+// lane is the part of a Queue one goroutine delivers. Its fields but
+// current and lastAbandon are guarded by Queue.mu.
+type lane struct {
+	security    bool
+	items       []item
+	running     bool
+	idle        chan struct{} // closed when the delivering goroutine ends
+	unannounced uint64
+	current     atomic.Uint64 // the number of the callback that runs; 0 when none
+	lastAbandon atomic.Uint64 // the number of the callback last counted as abandoned
 }
 
 type item struct {
@@ -132,7 +149,11 @@ type coalescedReports struct {
 }
 
 // New returns an empty Queue.
-func New() *Queue { return &Queue{} }
+func New() *Queue {
+	q := &Queue{}
+	q.lanes[1].security = true
+	return q
+}
 
 // Post queues fn, the delivery of one observation of the callback named
 // what, whose payload is size bytes, as an ordinary observation. It never
@@ -144,15 +165,18 @@ func (q *Queue) Post(what string, size int, fn func()) bool {
 
 // PostAs is Post for an observation of class c. An ordinary observation
 // (the zero Class) and a refusal report fit while fewer than MaxItems -
-// Reserved places and MaxBytes - ReservedBytes bytes are taken; a security
-// fact while fewer than MaxItems and MaxBytes are. A refusal report whose
-// Key already holds Share places is counted (Coalesced), not queued, and
-// PostAs reports false.
+// Reserved places and MaxBytes - ReservedBytes bytes are taken, in both
+// lanes together; a security fact while fewer than MaxItems and MaxBytes
+// are, and goes to the security lane. A refusal report whose Key already
+// holds Share places is counted (Coalesced), not queued, and PostAs
+// reports false.
 func (q *Queue) PostAs(c Class, what string, size int, fn func()) bool {
 	size += itemSize
 	maxItems, maxBytes := MaxItems-Reserved, MaxBytes-ReservedBytes
+	l := &q.lanes[0]
 	if c.security {
 		maxItems, maxBytes = MaxItems, MaxBytes
+		l = &q.lanes[1]
 	}
 	keyed := c.key != (Key{})
 	q.mu.Lock()
@@ -165,13 +189,16 @@ func (q *Queue) PostAs(c Class, what string, size int, fn func()) bool {
 		q.notQueued.Add(1)
 		return false
 	}
-	if len(q.items) >= maxItems || q.bytes+size > maxBytes {
-		q.unannounced++
+	if len(q.lanes[0].items)+len(q.lanes[1].items) >= maxItems || q.bytes+size > maxBytes {
+		l.unannounced++
 		q.mu.Unlock()
 		q.dropped.Add(1)
+		if c.security {
+			q.securityDropped.Add(1)
+		}
 		return false
 	}
-	q.items = append(q.items, item{what: what, size: size, fn: fn, key: c.key})
+	l.items = append(l.items, item{what: what, size: size, fn: fn, key: c.key})
 	q.bytes += size
 	if keyed {
 		if q.shares == nil {
@@ -179,20 +206,25 @@ func (q *Queue) PostAs(c Class, what string, size int, fn func()) bool {
 		}
 		q.shares[c.key]++
 	}
-	start := !q.running
+	start := !l.running
 	if start {
-		q.running = true
-		q.idle = make(chan struct{})
+		l.running = true
+		l.idle = make(chan struct{})
 	}
 	q.mu.Unlock()
 	if start {
-		go q.work()
+		go q.work(l)
 	}
 	return true
 }
 
-// Dropped returns how many observations have been dropped.
+// Dropped returns how many observations have been dropped, security facts
+// included.
 func (q *Queue) Dropped() uint64 { return q.dropped.Load() }
+
+// SecurityDropped returns how many of the dropped observations were
+// security facts.
+func (q *Queue) SecurityDropped() uint64 { return q.securityDropped.Load() }
 
 // Abandoned returns how many callbacks Settle has stopped waiting for while
 // they ran, each callback once.
@@ -209,46 +241,66 @@ func (q *Queue) Delivered() uint64 { return q.delivered.Load() }
 func (q *Queue) Idle() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return !q.running
+	return !q.lanes[0].running && !q.lanes[1].running
 }
 
 // Settle waits, at most bound, until everything queued has been delivered,
-// and then drops what is still queued: it is counted as dropped (Dropped),
-// and not announced, since nothing that follows may be delivered. A
-// callback that is still running then is not waited for: it is counted as
-// abandoned (Abandoned), once, however many calls of Settle find it
-// running. Settle returns how many it dropped. Observations posted
-// afterwards are delivered as before.
+// and then drops what is still queued: it is counted as dropped (Dropped,
+// and SecurityDropped for security facts), and not announced, since
+// nothing that follows may be delivered. A callback that is still running
+// then is not waited for: it is counted as abandoned (Abandoned), once,
+// however many calls of Settle find it running. Settle returns how many it
+// dropped. Observations posted afterwards are delivered as before.
 func (q *Queue) Settle(bound time.Duration) int {
 	q.mu.Lock()
-	if !q.running {
-		q.mu.Unlock()
+	var idle []chan struct{}
+	for i := range q.lanes {
+		if q.lanes[i].running {
+			idle = append(idle, q.lanes[i].idle)
+		}
+	}
+	q.mu.Unlock()
+	if len(idle) == 0 {
 		return 0
 	}
-	idle := q.idle
-	q.mu.Unlock()
 	if bound > 0 {
 		t := time.NewTimer(bound)
 		defer t.Stop()
-		select {
-		case <-idle:
+		waited := 0
+	wait:
+		for _, ch := range idle {
+			select {
+			case <-ch:
+				waited++
+			case <-t.C:
+				break wait
+			}
+		}
+		if waited == len(idle) {
 			return 0
-		case <-t.C:
 		}
 	}
-	if cur := q.current.Load(); cur != 0 && q.lastAbandon.Swap(cur) != cur {
-		q.abandoned.Add(1)
-	}
+	n, security := 0, 0
 	q.mu.Lock()
-	n := len(q.items)
-	clear(q.items)
-	q.items = q.items[:0]
+	for i := range q.lanes {
+		l := &q.lanes[i]
+		if cur := l.current.Load(); cur != 0 && l.lastAbandon.Swap(cur) != cur {
+			q.abandoned.Add(1)
+		}
+		n += len(l.items)
+		if l.security {
+			security = len(l.items)
+		}
+		clear(l.items)
+		l.items = l.items[:0]
+	}
 	q.bytes = 0
 	clear(q.shares)
 	clear(q.coalesced)
 	q.announce = nil
 	q.mu.Unlock()
 	q.dropped.Add(uint64(n))
+	q.securityDropped.Add(uint64(security))
 	return n
 }
 
@@ -264,44 +316,44 @@ func BoundBy(ctx context.Context) time.Duration {
 	return CloseBound
 }
 
-// work delivers the queue until it is empty. A callback that calls
+// work delivers the lane l until it is empty. A callback that calls
 // runtime.Goexit ends this goroutine; a new one goes on with the rest.
-func (q *Queue) work() {
+func (q *Queue) work(l *lane) {
 	returned := false
 	defer func() {
 		if !returned {
-			go q.work()
+			go q.work(l)
 		}
 	}()
 	for {
 		q.mu.Lock()
-		if n := q.unannounced; n > 0 && q.OnDrop != nil {
-			q.unannounced = 0
+		if n := l.unannounced; n > 0 && q.OnDrop != nil {
+			l.unannounced = 0
 			q.mu.Unlock()
-			q.run("drop report", func() { q.OnDrop(n) })
+			q.run(l, "drop report", func() { q.OnDrop(n, l.security) })
 			continue
 		}
-		if len(q.announce) > 0 {
+		if !l.security && len(q.announce) > 0 {
 			a := q.announce[0]
 			q.announce = q.announce[1:]
 			q.mu.Unlock()
 			if f := q.OnCoalesce; f != nil {
-				q.run("coalesce report", func() { f(a.key, a.n) })
+				q.run(l, "coalesce report", func() { f(a.key, a.n) })
 			}
 			continue
 		}
-		if len(q.items) == 0 {
-			q.running = false
-			close(q.idle)
-			q.items = nil
-			q.unannounced = 0
+		if len(l.items) == 0 {
+			l.running = false
+			close(l.idle)
+			l.items = nil
+			l.unannounced = 0
 			q.mu.Unlock()
 			returned = true
 			return
 		}
-		it := q.items[0]
-		q.items[0] = item{}
-		q.items = q.items[1:]
+		it := l.items[0]
+		l.items[0] = item{}
+		l.items = l.items[1:]
 		q.bytes -= it.size
 		if it.key != (Key{}) {
 			if q.shares[it.key]--; q.shares[it.key] <= 0 {
@@ -313,15 +365,15 @@ func (q *Queue) work() {
 			}
 		}
 		q.mu.Unlock()
-		q.run(it.what, it.fn)
+		q.run(l, it.what, it.fn)
 		q.delivered.Add(1)
 	}
 }
 
-// run calls fn and recovers a panic.
-func (q *Queue) run(what string, fn func()) {
-	q.current.Store(q.seq.Add(1))
-	defer q.current.Store(0) // after the panic report, a callback too
+// run calls fn on the goroutine of lane l and recovers a panic.
+func (q *Queue) run(l *lane, what string, fn func()) {
+	l.current.Store(q.seq.Add(1))
+	defer l.current.Store(0) // after the panic report, a callback too
 	defer func() {
 		if r := recover(); r != nil && q.OnPanic != nil {
 			stack := debug.Stack()

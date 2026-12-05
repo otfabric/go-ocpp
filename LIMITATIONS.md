@@ -192,8 +192,9 @@ not decide, and what they leave to the application:
   before the next delivery, but the facts themselves are gone. So is what
   is still queued when the client's `Close` or the server's `Shutdown`
   reaches its bound (500 ms), or when the server's `Close` returns:
-  counted, not announced. The last 32 places are kept for security facts,
-  which can still be lost to each other; the reports of refusals made
+  counted, not announced. Security facts are delivered apart, and the
+  last 32 places are kept for them, but they can still be lost to each
+  other (counted in `Stats().SecurityObservationsDropped`); the reports of refusals made
   before the `Authenticator` are counted, not delivered, past an eighth of
   the queue per source and reason (`Stats().ObservationsCoalesced`).
   [OBSERVABILITY.md](OBSERVABILITY.md#what-can-be-lost) lists the

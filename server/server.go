@@ -178,8 +178,9 @@ func New(opts ...Option) (*Server, error) {
 		o.maxAfterResponse = DefaultMaxAfterResponse
 	}
 	// Every observation (the Metrics, the frame and decision observers,
-	// the log records) is delivered by one goroutine of the library from a
-	// bounded queue: no goroutine of a connection, of the admission or of
+	// the log records) is delivered by goroutines of the library from a
+	// bounded queue, the security facts on a lane of their own (obsq,
+	// OBS-R03): no goroutine of a connection, of the admission or of
 	// the accept loop waits for application code to observe, and one that
 	// blocks holds up only that delivery; what does not fit is dropped and
 	// counted (Stats.ObservationsDropped), and the next delivery says so.
@@ -191,9 +192,10 @@ func New(opts ...Option) (*Server, error) {
 		log = obsq.Logger(q, o.logger)
 	}
 	log = log.With("component", "ocpp.server")
-	q.OnDrop = func(n uint64) {
+	q.OnDrop = func(n uint64, security bool) {
 		if appLog != nil {
-			appLog.Warn("observations dropped: an observation callback or the log handler is slower than what is observed", "count", n)
+			appLog.Warn("observations dropped: an observation callback or the log handler is slower than what is observed", "count", n,
+				"security", security)
 		}
 	}
 	q.OnPanic = func(what string, v any, stack []byte) {

@@ -40,6 +40,12 @@ type Stats struct {
 	// Close or Shutdown stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// SecurityObservationsDropped counts the security facts among them
+	// (decision observations, authentication results, the log records of
+	// refused messages): they have a lane of the queue, and 32 places of
+	// it, of their own, so they are lost only when more of them wait than
+	// the queue holds.
+	SecurityObservationsDropped uint64
 	// ObservationsAbandoned counts the observation callbacks (or log
 	// handler calls) that were still running when Close or Shutdown stopped
 	// waiting for the delivery, each callback once: they run on, on the
@@ -81,18 +87,19 @@ func (c *Client) Stats() Stats {
 	dropped, abandoned := c.stateDropped, c.stateAbandoned
 	c.mu.Unlock()
 	return Stats{
-		HandlersAbandoned:      c.handlersAbandoned.Load(),
-		StateHandlersAbandoned: abandoned,
-		StateChangesDropped:    dropped,
-		ObservationsAbandoned:  c.obs.Abandoned(),
-		ObservationsDropped:    c.obs.Dropped(),
-		AfterResponseRunning:   c.after.Running(),
-		AfterResponseStarted:   c.after.Acquired(),
-		AfterResponseRefused:   c.after.Refused(),
-		DecisionsRunning:       c.decisions.Running(),
-		DecisionsRefused:       c.decisions.Refused(),
-		DecisionsTimedOut:      c.decisionTimeouts.Load(),
-		DecisionsAbandoned:     c.decisionsAbandoned.Load(),
-		SendsDropped:           c.sendsDropped.Load(),
+		HandlersAbandoned:           c.handlersAbandoned.Load(),
+		StateHandlersAbandoned:      abandoned,
+		StateChangesDropped:         dropped,
+		ObservationsAbandoned:       c.obs.Abandoned(),
+		ObservationsDropped:         c.obs.Dropped(),
+		SecurityObservationsDropped: c.obs.SecurityDropped(),
+		AfterResponseRunning:        c.after.Running(),
+		AfterResponseStarted:        c.after.Acquired(),
+		AfterResponseRefused:        c.after.Refused(),
+		DecisionsRunning:            c.decisions.Running(),
+		DecisionsRefused:            c.decisions.Refused(),
+		DecisionsTimedOut:           c.decisionTimeouts.Load(),
+		DecisionsAbandoned:          c.decisionsAbandoned.Load(),
+		SendsDropped:                c.sendsDropped.Load(),
 	}
 }

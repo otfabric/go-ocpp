@@ -500,6 +500,12 @@ type Stats struct {
 	// Close or Shutdown stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// SecurityObservationsDropped counts the security facts among them
+	// (decision observations, authentication results, the log records of
+	// refused messages): they have a lane of the queue, and 32 places of
+	// it, of their own, so they are lost only when more of them wait than
+	// the queue holds.
+	SecurityObservationsDropped uint64
 	// ObservationsAbandoned counts the observation callbacks (or log
 	// handler calls) that were still running when Close or Shutdown stopped
 	// waiting for the delivery, each callback once: they run on, on the

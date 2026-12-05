@@ -19,22 +19,25 @@ import (
 )
 
 // refusalRecorder records the stations whose authentication refusal
-// Metrics.OnConnectFailed was told of; its first call blocks until the
-// test releases it (an observer that falls behind for a moment).
+// Metrics.OnConnectFailed was told of; its first report of another refusal
+// blocks until the test releases it (an ordinary consumer that is stuck).
 type refusalRecorder struct {
 	ocpp.NopMetrics
-	once    sync.Once
+	blocked atomic.Bool
 	gate    chan struct{}
 	mu      sync.Mutex
 	refused []string
 }
 
 func (m *refusalRecorder) OnConnectFailed(info ocpp.ConnInfo, err error) {
-	m.once.Do(func() { <-m.gate })
 	if errors.Is(err, server.ErrNotAuthenticated) {
 		m.mu.Lock()
 		m.refused = append(m.refused, info.StationID)
 		m.mu.Unlock()
+		return
+	}
+	if m.blocked.CompareAndSwap(false, true) {
+		<-m.gate
 	}
 }
 
@@ -44,13 +47,15 @@ func (m *refusalRecorder) stations() []string {
 	return append([]string(nil), m.refused...)
 }
 
-// While the observer is behind, a flood of requests without a station
-// identity from one source does not crowd out another station's
-// authentication refusal: the reports of refusals made before the
-// Authenticator are counted, not queued, past an eighth of the observation
-// queue per source and reason (Stats.ObservationsCoalesced), and security
-// facts have places of their own. Nothing is dropped, the refusal is
-// delivered, and a Warn record says how many reports were coalesced.
+// OBS-R03: while the consumer of the ordinary observations is blocked, a
+// flood of requests without a station identity from one source does not
+// crowd out or hold up another station's authentication refusal: the
+// reports of refusals made before the Authenticator are counted, not
+// queued, past an eighth of the observation queue per source and reason
+// (Stats.ObservationsCoalesced), and security facts have places, and a
+// delivering goroutine, of their own. The refusal is delivered while the
+// ordinary consumer is still blocked; nothing is dropped, and once it is
+// released a Warn record says how many reports were coalesced.
 func TestRefusalFloodKeepsAuthenticationRefusals(t *testing.T) {
 	m := &refusalRecorder{gate: make(chan struct{})}
 	var released sync.Once
@@ -91,14 +96,18 @@ func TestRefusalFloodKeepsAuthenticationRefusals(t *testing.T) {
 	if !errors.As(err, &he) || he.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("Connect: %v, want HTTP 401", err)
 	}
-	release()
-	eventually(t, "the station's authentication refusal to be delivered", func() bool {
+	eventually(t, "the station's authentication refusal to be delivered while the ordinary consumer is blocked", func() bool {
 		got := m.stations()
 		return len(got) > 0 && got[len(got)-1] == "VICTIM"
 	})
-	if st := srv.Stats(); st.ObservationsDropped != 0 || st.ObservationsCoalesced == 0 {
-		t.Fatalf("ObservationsDropped %d, ObservationsCoalesced %d, want 0 and more", st.ObservationsDropped, st.ObservationsCoalesced)
+	if !m.blocked.Load() {
+		t.Fatal("the ordinary consumer was never blocked")
 	}
+	if st := srv.Stats(); st.ObservationsDropped != 0 || st.SecurityObservationsDropped != 0 || st.ObservationsCoalesced == 0 {
+		t.Fatalf("ObservationsDropped %d, SecurityObservationsDropped %d, ObservationsCoalesced %d; want 0, 0 and more",
+			st.ObservationsDropped, st.SecurityObservationsDropped, st.ObservationsCoalesced)
+	}
+	release()
 	eventually(t, "the coalesced reports to be announced", func() bool {
 		return strings.Contains(logs.String(), "connection refusals not reported one by one") && strings.Contains(logs.String(), "source=127.0.0.1")
 	})
