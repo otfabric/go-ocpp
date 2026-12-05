@@ -331,7 +331,9 @@ func (e *Endpoint) dispatchLoop() {
 			// answer and is delivered, but does not count as in flight: a
 			// peer that keeps sending must not keep a drain from ending.
 			// Its handler gets a context that the Close ending the drain
-			// does not cancel, as for the SENDs delivered after the end.
+			// does not cancel, as for the SENDs delivered after the end;
+			// its decision still ends with the connection
+			// (authorizeIncoming).
 			e.active.Add(-1)
 			if f.Type == ocppj.Send {
 				e.dispatch(context.WithoutCancel(e.ctx), f, false)

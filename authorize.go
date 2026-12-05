@@ -94,7 +94,9 @@ type MessageRequest struct {
 // the connection ends (Close, Shutdown's close, a lost connection, a
 // replacement), with the response timeout as its deadline; for an outgoing
 // message, the caller's. The end of the connection ends a pending
-// decision: it refuses at once, with ErrDecisionEnded, and so does an
+// decision, also of a SEND dispatched while the connection drains (whose
+// handler gets a context the end does not cancel): its context is
+// cancelled, it refuses at once, with ErrDecisionEnded, and so does an
 // allow returned after it; the handler does not run. Shutdown and Drain do
 // not end it: an incoming CALL whose decision has started counts as
 // started, and Shutdown waits for it as for a handler, within the response

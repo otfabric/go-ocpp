@@ -24,11 +24,12 @@ import (
 // ResponseTimeout (DecisionTimedOut, refused): past that the answer would
 // come after the peer's own timeout. When no unit is free the message is
 // refused at once (DecisionTimedOut, ocpp.ErrBusy), without asking. The end
-// of the connection while the decision is pending ends it: refused at once
-// (ocpp.ErrDecisionEnded), and a nil decision that the dispatcher still
-// receives after the end refuses too. A SEND delivered after the end
-// (Drain, deliverReceivedSends) is still decided, with a context the end
-// does not cancel, and its decision stands. A message is never handled
+// of the connection while the decision is pending ends it: its context is
+// cancelled and it is refused at once (ocpp.ErrDecisionEnded), also for a
+// SEND dispatched while draining, and a nil decision that the dispatcher
+// still receives after the end refuses too. A SEND delivered after the end
+// (deliverReceivedSends) is still decided, with a context the end does not
+// cancel, and its decision stands. A message is never handled
 // without a decision.
 func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f ocppj.Frame) error {
 	a := e.cfg.Authorizer
@@ -46,6 +47,13 @@ func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f 
 	}
 	dctx, cancel := context.WithTimeout(ctx, e.cfg.ResponseTimeout)
 	defer cancel()
+	if !endedBefore {
+		// ctx may be one the end does not cancel (a SEND dispatched while
+		// draining, for its handler): the decision ends with the
+		// connection all the same.
+		stop := context.AfterFunc(e.ctx, cancel)
+		defer stop()
+	}
 	// The decision is stored before decided is closed: one stored by the
 	// time the dispatcher looks counts, also when the deadline or the end
 	// came in the same moment.
