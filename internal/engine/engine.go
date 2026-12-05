@@ -91,14 +91,32 @@ type Config struct {
 	Authorizer ocpp.MessageAuthorizer
 	// DecisionObserver gets every decision of Authorizer. Nil: none.
 	DecisionObserver ocpp.DecisionObserver
+	// SecurityContext is the context the log records of security facts
+	// (a refused message) are logged with, so that the owner's logger can
+	// tell them apart. Nil: context.Background().
+	SecurityContext context.Context
 	// DecisionBudget bounds the decisions of Authorizer on incoming CALLs
 	// and SENDs that run at once, abandoned ones included (authorize.go).
 	// Nil: no bound but the one decision per connection a dispatcher waits
 	// for.
 	DecisionBudget Budget
 	// DecisionTimeouts, when set, counts the incoming messages refused
-	// because the authorizer did not decide within ResponseTimeout.
-	DecisionTimeouts *atomic.Uint64
+	// because the authorizer did not decide within ResponseTimeout, and
+	// DecisionsAbandoned those refused because the connection ended while
+	// the decision was pending (ocpp.DecisionEnded): the dispatcher stops
+	// waiting for the authorizer, which runs on.
+	DecisionTimeouts   *atomic.Uint64
+	DecisionsAbandoned *atomic.Uint64
+	// HandlersAbandoned, when set, counts the connections that ended while
+	// application code ran on their dispatcher (a handler, the handler
+	// interceptor, a method of the error a handler returned): Close does
+	// not wait for it. The authorizer is not: the dispatcher stops waiting
+	// for it when the connection ends (DecisionsAbandoned).
+	HandlersAbandoned *atomic.Uint64
+	// SendsDropped, when set, counts the incoming SENDs dropped because the
+	// incoming queue was full while an outgoing CALL awaited its response
+	// (enqueue).
+	SendsDropped *atomic.Uint64
 	// AfterBudget bounds the functions registered with ocpp.AfterResponse
 	// that run at once, abandoned ones included. Nil: no bound.
 	AfterBudget Budget
@@ -128,8 +146,9 @@ const (
 	incomingQueue = 16
 	// maxOverflow is how many more the reader keeps while an outgoing CALL
 	// awaits its response, so that it can read that response; past it, or
-	// past maxOverflowFrames frames of the size limit, the peer is over
-	// any bound OCPP lets it reach and the connection is closed (1008).
+	// past maxOverflowFrames frames of the size limit, a CALL is over any
+	// bound OCPP lets the peer reach and closes the connection (1008), and
+	// a SEND is dropped and counted (enqueue).
 	maxOverflow       = 256
 	maxOverflowFrames = 16
 	// defaultFrameSize stands for the size limit when there is none.
@@ -190,6 +209,7 @@ type Endpoint struct {
 	done         chan struct{} // closed when the dispatcher has exited too (see Done)
 	ioLive, live atomic.Int64  // goroutines of ioDone, and of done, not yet returned
 	inHandler    atomic.Bool
+	appRunning   atomic.Bool // application code runs on the dispatcher: a handler, the interceptor, a method of the handler's error
 	// lateApp is closed when the dispatcher starts application code after
 	// the endpoint ended (a SEND delivered after the end), so that Close
 	// does not wait for it.
@@ -301,6 +321,9 @@ func (e *Endpoint) Start() {
 // ioExit is the end of one of the I/O goroutines.
 func (e *Endpoint) ioExit() {
 	if e.ioLive.Add(-1) == 0 {
+		if c := e.cfg.HandlersAbandoned; c != nil && e.appRunning.Load() {
+			c.Add(1) // the connection has ended; nothing waits for the handler
+		}
 		if f := e.cfg.OnIOEnd; f != nil {
 			f() // before ioDone: what waits for IODone sees its effect
 		}

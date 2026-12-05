@@ -7,6 +7,9 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,7 +56,7 @@ func (l *failingListener) Close() error   { return nil }
 func (l *failingListener) Addr() net.Addr { return addr("test") }
 
 func newTestAcceptor(raw net.Listener) *tlsAcceptor {
-	return newTLSAcceptor(raw, &tls.Config{}, time.Hour, 8, slog.New(slog.DiscardHandler), ocpp.NopMetrics{})
+	return newTLSAcceptor(raw, &tls.Config{}, time.Hour, 8, slog.New(slog.DiscardHandler), ocpp.NopMetrics{}, new(atomic.Int64), new(atomic.Uint64))
 }
 
 // An error of the listener reaches the http.Server, which decides whether
@@ -92,5 +95,38 @@ func TestTLSAcceptorClose(t *testing.T) {
 	defer func() { _, _ = station.Close(), csms.Close() }()
 	if err := a.deliver(csms); !errors.Is(err, ocpp.ErrClosed) {
 		t.Errorf("deliver after Close: %v", err)
+	}
+}
+
+// connectFailures records the OnConnectFailed reports.
+type connectFailures struct {
+	ocpp.NopMetrics
+	mu   sync.Mutex
+	errs []error
+}
+
+func (m *connectFailures) OnConnectFailed(_ ocpp.ConnInfo, err error) {
+	m.mu.Lock()
+	m.errs = append(m.errs, err)
+	m.mu.Unlock()
+}
+
+// The refusals that did not fit in the queue of the reporting goroutine
+// are each reported to OnConnectFailed and logged once with their count.
+func TestTLSReportOverflow(t *testing.T) {
+	var logs strings.Builder
+	m := &connectFailures{}
+	a := &tlsAcceptor{metrics: m, log: slog.New(slog.NewTextHandler(&logs, nil))}
+	a.overflow.Store(3)
+	a.reportOverflow()
+	if len(m.errs) != 3 || !errors.Is(m.errs[0], ErrStationLimit) {
+		t.Fatalf("OnConnectFailed %v, want 3 wrapping ErrStationLimit", m.errs)
+	}
+	if out := logs.String(); !strings.Contains(out, "connections refused") || !strings.Contains(out, "count=3") {
+		t.Fatalf("log %q", out)
+	}
+	a.reportOverflow() // nothing more to report
+	if len(m.errs) != 3 {
+		t.Fatalf("OnConnectFailed %d after an empty report, want 3", len(m.errs))
 	}
 }

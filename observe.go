@@ -116,8 +116,8 @@ type Interceptor func(ctx context.Context, info CallInfo, next func(context.Cont
 
 // FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It
 // is called with a copy of the frame, which it owns, on a goroutine of the
-// client or server that delivers the observations from a bounded queue, in
-// order, one at a time: never on a connection's goroutines, so one that is
+// client or server that delivers the ordinary observations from a bounded
+// queue, in order, one at a time: never on a connection's goroutines, so one that is
 // slow or blocks holds up no connection. What does not fit the queue is
 // dropped and counted (the client's and server's Stats), and the next
 // delivery logs how many, at Warn. One that panics is recovered and
@@ -127,7 +127,11 @@ type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 
 // Metrics receives events for metrics. The callbacks are called on a
 // goroutine of the client or server that delivers the observations from a
-// bounded queue, in the order they happened, one at a time: never on the
+// bounded queue, in the order they happened, one at a time; the security
+// facts among them (the server's OnConnectFailed for a station that
+// reached the Authenticator) are delivered in order by a goroutine of
+// their own, so a callback may run on both at once and must be safe for
+// concurrent use. Never on the
 // goroutine where the event happens (a connection's reader, writer, pinger
 // or dispatcher, the goroutine of a Call, Send or Close, the client's
 // supervisor, the HTTP request of a station's handshake, the accept loop),

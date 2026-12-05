@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -441,16 +442,21 @@ type bufConn struct {
 }
 
 // The client side: a CSMS that stalls the closing handshake holds neither
-// Close nor the close of a binary message past the bound.
+// Close nor the close of a binary message past the bound, whether the
+// HTTP client's transport is an *http.Transport or another RoundTripper.
 func TestDialCloseBounded(t *testing.T) {
 	leakcheck.Check(t)
 	shortClose(t)
-	for _, name := range []string{"Close", "binary message"} {
+	for _, name := range []string{"Close", "binary message", "Close, own transport"} {
 		t.Run(name, func(t *testing.T) {
 			url, conns := rawCSMS(t, "ocpp1.6")
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			c, _, err := Dial(ctx, url, DialOptions{Subprotocols: []string{"ocpp1.6"}})
+			var hc *http.Client
+			if strings.HasSuffix(name, "own transport") {
+				hc = &http.Client{Transport: roundTripper{http.DefaultTransport}}
+			}
+			c, _, err := Dial(ctx, url, DialOptions{HTTPClient: hc, Subprotocols: []string{"ocpp1.6"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -470,7 +476,7 @@ func TestDialCloseBounded(t *testing.T) {
 			}
 			_, _ = peer.Write(stalledHeader(false))
 			within(t, 5*time.Second, "the closing handshake", func() {
-				if err := <-ret; (err == nil) != (name == "Close") {
+				if err := <-ret; (err == nil) != strings.HasPrefix(name, "Close") {
 					t.Errorf("%s: %v", name, err)
 				}
 			})
@@ -505,5 +511,14 @@ func TestCloseTimeout(t *testing.T) {
 	restore()
 	if closeTimeout() != defaultCloseTimeout {
 		t.Fatal(closeTimeout())
+	}
+}
+
+// A client without a transport of its own records the 101 response through
+// http.DefaultTransport, as net/http would use it.
+func TestRecordUpgradeDefaultTransport(t *testing.T) {
+	hc, u := recordUpgrade(&http.Client{})
+	if u.rt != http.DefaultTransport || hc.Transport != u {
+		t.Fatalf("recordUpgrade: transport %T, record's %T", hc.Transport, u.rt)
 	}
 }

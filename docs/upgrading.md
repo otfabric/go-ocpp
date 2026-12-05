@@ -3,10 +3,137 @@
 Behaviour changes that a minor release makes, and what an application does
 about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v0.9.0: nothing waits for application code
+
+What changed:
+
+- The client's supervisor notices, reports and redials a lost connection
+  while a handler of that connection still runs. The handler runs on;
+  `Done` stays open until it returns, and `Stats().HandlersAbandoned`
+  counts it. Its `Call`s go to the new connection, or fail with
+  `ocpp.ErrNotConnected`.
+- The client's state handler never holds the supervisor. Past 16 waiting
+  changes the oldest is dropped, logged and counted
+  (`Stats().StateChangesDropped`); the handler gets the latest ones.
+- `Client.Shutdown` drains for at most the response timeout, also with a
+  context that never ends, then returns `context.DeadlineExceeded` and
+  closes.
+- The server waits for the `Authenticator` at most the handshake timeout,
+  and not past the start of `Shutdown` or `Close` or the end of the
+  station's request. Then the station gets HTTP 503, the decision is
+  `ocpp.DecisionTimedOut` (handshake timeout) or `ocpp.DecisionEnded`,
+  and `Stats().AuthenticationsAbandoned` counts the call. The
+  `Authenticator` runs on and keeps its place in `WithMaxStations` until
+  it returns; its late decision is ignored.
+- While a CALL of this end awaits its answer, a SEND past the bound of the
+  incoming queue is dropped and counted (`Stats().SendsDropped`) instead
+  of closing the connection; a CALL past it still closes with 1008.
+- `Server.Close` returns once the connections have closed, within the
+  closing handshake's bound (10 s).
+- Reports of refusals made before the `Authenticator` are counted
+  (`Stats().ObservationsCoalesced`) instead of queued past an eighth of
+  the observation queue per source and reason; security facts have 32
+  places, a delivering goroutine and a loss counter
+  (`Stats().SecurityObservationsDropped`) of their own (OBSERVABILITY.md,
+  What can be lost). A `Metrics` implementation may be called on two
+  goroutines at once.
+- `client.Stats` and `server.Stats` gain fields.
+
+What to do:
+
+- Build `Stats` values with field names, if at all; most code only reads
+  them:
+
+  ```go
+  st := srv.Stats()
+  if st.AuthenticationsAbandoned > 0 || st.HandlersAbandoned > 0 {
+  	slog.Warn("application code outlived its connection",
+  		"authentications", st.AuthenticationsAbandoned,
+  		"handlers", st.HandlersAbandoned)
+  }
+  ```
+
+- A handler that may block (hardware, a slow backend) and must not act
+  for a connection that is gone: watch its context, which ends with the
+  connection, and check the result of what it sends:
+
+  ```go
+  func (h *handler) Dispatch(ctx context.Context, p ocpp.Peer, action string, payload json.RawMessage) (json.RawMessage, error) {
+  	select {
+  	case res := <-h.hardware:
+  		return res, nil
+  	case <-ctx.Done():
+  		return nil, ctx.Err() // the connection ended; a new one may be up
+  	}
+  }
+  ```
+
+- A state handler that counted every change: count losses from
+  `Stats().StateChangesDropped` as well, or keep the handler short:
+
+  ```go
+  client.WithStateHandler(func(s ocpp.State, err error) {
+  	select {
+  	case states <- s: // a consumer of its own does the slow work
+  	default:
+  	}
+  })
+  ```
+
+- Code that called `Client.Shutdown(context.Background())` to wait as
+  long as a handler takes: wait for `Done` after it instead.
+
+  ```go
+  if err := c.Shutdown(context.Background()); errors.Is(err, context.DeadlineExceeded) {
+  	<-c.Done() // the handlers still running return here
+  }
+  ```
+
+- An `Authenticator` that may take longer than the handshake timeout
+  (a remote directory): raise `WithHandshakeTimeout`, or answer from a
+  cache; watch its context, which ends at the timeout. A decision
+  observer or `Metrics.OnConnectFailed` that looked for `DecisionEnded`
+  after a slow `Authenticator`: handle `DecisionTimedOut` as well.
+
+  ```go
+  server.WithDecisionObserver(func(d ocpp.Decision) {
+  	switch d.Outcome {
+  	case ocpp.DecisionTimedOut, ocpp.DecisionEnded:
+  		slowDecisions.Add(1)
+  	}
+  })
+  ```
+
+  Do not use the `ConnectRequest`'s `Request` after the `Authenticator`
+  returns, or after its context ends.
+- A SEND handler that may fall behind a peer's SEND stream while this end
+  awaits an answer: watch `Stats().SendsDropped`, and make the handler
+  hand the work off instead of doing it inline.
+- A `Metrics` implementation that relied on being called one call at a
+  time (v0.8.x): make it safe for concurrent use, as before v0.8.0.
+
+  ```go
+  type counts struct {
+  	ocpp.NopMetrics
+  	refused atomic.Uint64
+  }
+
+  func (c *counts) OnConnectFailed(ocpp.ConnInfo, error) { c.refused.Add(1) }
+  ```
+
+- A consumer of `Metrics.OnConnectFailed` that counted every refused
+  request: add `Stats().ObservationsCoalesced`, and read the Warn record
+  "connection refusals not reported one by one" for the source.
+- Code that called `Server.Close` on a hot path expecting it to return at
+  once: call it from a goroutine of its own.
+
 ## v0.8.0: application code off the library's goroutines
 
-What changed: no goroutine of a connection, of the client's supervisor,
-of the server's accept loop or of `Shutdown` waits for application code.
+What changed: no goroutine of a connection, of the server's accept loop
+or of `Shutdown` waits for application code. (Corrected in v0.9.0: the
+client's supervisor still did, after a lost connection for that
+connection's handler, and past 16 waiting changes for the state handler;
+v0.9.0 removes both waits.)
 
 - Observations (Metrics callbacks but the client's `OnConnect` and
   `OnDisconnect`, the frame observer, the decision observer, the log

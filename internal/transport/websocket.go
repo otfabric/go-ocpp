@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,6 +35,9 @@ func closeTimeout() time.Duration {
 	return defaultCloseTimeout
 }
 
+// CloseTimeout returns the bound of a closing handshake.
+func CloseTimeout() time.Duration { return closeTimeout() }
+
 // SetCloseTimeout sets the bound of a closing handshake, for tests, and
 // returns a function that restores the previous one.
 func SetCloseTimeout(d time.Duration) (restore func()) {
@@ -58,11 +62,12 @@ type DialOptions struct {
 // server answered the handshake, also on failure, so that its status can be
 // reported.
 //
-// The closing handshake of the connection is bounded (defaultCloseTimeout)
-// when the HTTP client's transport is an *http.Transport that dials with
-// DialContext or DialTLSContext (or neither); with another transport the
-// connection is out of reach, and a peer that stalls the closing handshake
-// can hold Close for as long as it keeps the connection open.
+// The closing handshake of the connection is bounded (defaultCloseTimeout):
+// past the bound the connection is closed. With an *http.Transport that
+// dials with DialContext or DialTLSContext (or neither) that is the
+// network connection it dialed; with another transport, the body of the
+// 101 response it returned, which carries the connection (its Close is
+// the transport's).
 //
 // Dial does not outlast ctx when the HTTP client's transport is an
 // *http.Transport (http.DefaultClient's is): a copy of it closes the
@@ -71,6 +76,10 @@ type DialOptions struct {
 // which would otherwise hold Dial past ctx.
 func Dial(ctx context.Context, url string, o DialOptions) (Conn, *http.Response, error) {
 	hc, d := bound(ctx, o.HTTPClient)
+	var body *upgraded
+	if d == nil {
+		hc, body = recordUpgrade(hc)
+	}
 	c, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
 		HTTPClient:      hc,
 		HTTPHeader:      o.Header,
@@ -83,8 +92,49 @@ func Dial(ctx context.Context, url string, o DialOptions) (Conn, *http.Response,
 	if o.ReadLimit > 0 {
 		c.SetReadLimit(o.ReadLimit)
 	}
-	return &wsConn{c: c, raw: d.closer(), compression: o.Compression && deflate(resp.Header)}, resp, nil
+	raw := d.closer()
+	if body != nil {
+		raw = body.close
+	}
+	return &wsConn{c: c, raw: raw, compression: o.Compression && deflate(resp.Header)}, resp, nil
 }
+
+// upgraded records the body of the 101 response of a transport that is
+// not an *http.Transport: it carries the connection, which closing it
+// closes. RoundTrip runs on the goroutine of Dial, which reads body once
+// it has returned.
+type upgraded struct {
+	rt   http.RoundTripper
+	body io.Closer
+}
+
+// recordUpgrade returns a copy of hc (not nil: bound substitutes
+// http.DefaultClient) whose transport records the body of the 101
+// response, and the record.
+func recordUpgrade(hc *http.Client) (*http.Client, *upgraded) {
+	rt := hc.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	u := &upgraded{rt: rt}
+	cp := *hc
+	cp.Transport = u
+	return &cp, u
+}
+
+// RoundTrip implements http.RoundTripper. The response is returned as it
+// is: coder/websocket needs its body to be the transport's.
+func (u *upgraded) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := u.rt.RoundTrip(r)
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		u.body = resp.Body
+	}
+	return resp, err
+}
+
+// close closes the recorded body: coder/websocket has made it the
+// connection of a successful Dial.
+func (u *upgraded) close() { _ = u.body.Close() }
 
 // AcceptOptions configure Accept.
 type AcceptOptions struct {

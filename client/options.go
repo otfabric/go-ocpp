@@ -166,7 +166,8 @@ func (r Reconnect) check() error {
 // Connect reports Connecting before it dials. Metrics.OnConnect and
 // OnDisconnect, and the "connected" log line, are reported the same way, in
 // order with the state changes. Close reports Closed from a goroutine of
-// the library and does not wait for it.
+// the library and does not wait for it; a call still running then is
+// counted (Stats.StateHandlersAbandoned).
 //
 // State and Err are the client's current values, which may be later than
 // the change being reported: the arguments are that change. The handler may
@@ -178,8 +179,10 @@ func (r Reconnect) check() error {
 //
 // While the handler does not return, the changes not yet reported wait. At
 // most 16 wait: beyond that, Connect fails at once with an error wrapping
-// ocpp.ErrBusy, and the supervisor reports a lost connection, and redials,
-// only once they are reported. One that panics is recovered and logged
+// ocpp.ErrBusy, and a change the supervisor or Close makes drops the
+// oldest waiting, logged at Warn and counted (Stats.StateChangesDropped):
+// the supervisor records a lost connection, and redials, whatever the
+// handler does. One that panics is recovered and logged
 // with its stack. One that calls runtime.Goexit ends only the goroutine it
 // runs on: the next changes are reported from a goroutine of the library,
 // and a Connect whose goroutine it ended while reporting Connecting is
@@ -265,8 +268,9 @@ func WithHeader(name, value string) Option {
 // connection waits too, and with it the pongs (see WithPingInterval). While
 // a CALL of the client awaits its answer, reading goes on, so that the
 // answer is received, and the messages read are queued beyond that, up to
-// 256 messages or 16 times the message size limit; a CSMS that sends more
-// than that while its answer is awaited has the connection closed with
+// 256 messages or 16 times the message size limit. Past that, while the
+// answer is awaited, a SEND of the CSMS is dropped, logged at Warn and
+// counted (Stats.SendsDropped), and a CALL closes the connection with
 // status 1008 (policy violation). Zero (the default) sets no limit. perSecond must
 // be a finite number and not negative, or New returns ErrInvalidOption; a
 // rate may be as low as one message in many hours.
