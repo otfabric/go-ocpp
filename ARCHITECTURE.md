@@ -546,10 +546,13 @@ if ok {
   completed handshake without one and an immediate close (T1).
 - `Shutdown(ctx)` stops accepting connections, drains the sessions (within
   ctx and the response timeout) and closes them with status 1001 (going
-  away). It returns when their connections have closed or `ctx` ends; it
-  waits for no application code (handlers, session handlers,
-  observations), which is counted instead (`Stats().Lingering`), and no
-  goroutine of the library waits for it. `Close` does not wait. `Serve` and `ListenAndServe` then return
+  away). It returns when their connections have closed and the calls of
+  onDisconnect have returned, or `ctx` ends; it waits for onDisconnect at
+  most the response timeout, and counts a call still running then
+  (`Stats().SessionHandlersAbandoned`). It waits for no other application
+  code (handlers, onConnect, observations), which is counted instead
+  (`Stats().Lingering`), and no goroutine of the library waits for it.
+  `Close` does not wait, and counts the onDisconnect calls that run. `Serve` and `ListenAndServe` then return
   `ocpp.ErrClosed`.
 
 ## Security

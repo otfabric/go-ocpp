@@ -140,7 +140,11 @@ same connection.
   queued when it returns is dropped and counted the same way, and a
   callback that runs is counted as abandoned. Observations of what
   happens afterwards (a refusal by a server that was shut down, a session
-  that ends later) are delivered as before. The
+  that ends later) are delivered as before. The server's `Shutdown` waits
+  for the onDisconnect calls that run within its context and the response
+  timeout; each call still running then, and each that runs when `Close`
+  returns, is counted once (`Stats().SessionHandlersAbandoned`) and runs
+  on, its session counted in `Stats().Lingering` until it returns. The
   counts in `Stats()` (sessions, lingering sessions, dropped
   observations, `AfterResponse` functions and message decisions running,
   refused and timed out) are kept by the library and call no application
@@ -202,5 +206,7 @@ closed once the client is closed. `server.WithSessionHandler` reports
 sessions starting and ending, on the goroutine of the station's HTTP
 request, onDisconnect after onConnect has returned and the connection has
 closed; the session is removed, and `OnDisconnect` observed, when its
-connection closes, without waiting for them. An onConnect that does not
+connection closes, without waiting for them. The server's `Shutdown`
+waits for onDisconnect within its context and the response timeout
+([after Close](#after-close)). An onConnect that does not
 return normally is recovered and logged, and the session goes on.

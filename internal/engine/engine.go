@@ -104,8 +104,8 @@ type Config struct {
 	AfterBudget Budget
 	// OnIOEnd, when set, is called once the reader, the writer and the
 	// pinger have returned, and OnDone once the dispatcher has too, each on
-	// the goroutine that returned last. They are the owner's, not the
-	// application's: they must not block.
+	// the goroutine that returned last and before IODone or Done is closed.
+	// They are the owner's, not the application's: they must not block.
 	OnIOEnd, OnDone func()
 	// NewMessageID returns a message ID of at most 36 characters, unique on
 	// the connection. Nil: a random UUID.
@@ -312,10 +312,10 @@ func (e *Endpoint) ioExit() {
 // exit is the end of one of the endpoint's goroutines.
 func (e *Endpoint) exit() {
 	if e.live.Add(-1) == 0 {
-		close(e.done)
 		if f := e.cfg.OnDone; f != nil {
-			f()
+			f() // before done: what waits for Done sees its effect
 		}
+		close(e.done)
 	}
 }
 

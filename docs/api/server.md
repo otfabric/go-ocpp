@@ -327,7 +327,7 @@ WithResponseTimeout sets how long a CALL to a station waits for its response.
 func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, error)) Option
 ```
 
-WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned, and Shutdown does not wait for them. A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect that does not return normally is recovered and logged with its stack, and the session goes on; onDisconnect is not recovered by the server: the HTTP server that runs the request does that, when the session is already removed.
+WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned. Shutdown does not wait for onConnect; it waits for onDisconnect within its context and the response timeout, and counts a call it stops waiting for (Stats.SessionHandlersAbandoned). A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect that does not return normally is recovered and logged with its stack, and the session goes on; onDisconnect is not recovered by the server: the HTTP server that runs the request does that, when the session is already removed.
 
 #### func WithTLS
 
@@ -440,13 +440,17 @@ type Server struct {
 
 	// active counts the ServeHTTP goroutines in the library's part of their
 	// work (admission, and the wait for a session's connection to close),
-	// which Shutdown waits for; not while they run onConnect or
-	// onDisconnect, which Shutdown does not wait for.
+	// which Shutdown waits for; not while they run onConnect, which
+	// Shutdown does not wait for, or onDisconnect (disconnecting).
 
 	// lingering counts the sessions that have ended (or were replaced)
 	// whose application code still runs: a handler on their dispatcher, or
 	// onConnect or onDisconnect on their ServeHTTP. They count against
 	// WithMaxStations until it returns.
+
+	// disconnecting holds the sessions whose call of onDisconnect runs,
+	// which Shutdown waits for, and handlersAbandoned counts the calls it
+	// stopped waiting for (Stats.SessionHandlersAbandoned).
 
 	// obs delivers the observations (Metrics, the frame and decision
 	// observers, the log records) off the goroutines that make them.
@@ -473,7 +477,7 @@ New returns a Server.
 func (s *Server) Close() error
 ```
 
-Close is Shutdown without waiting: it stops accepting connections and starts closing every session with status 1001, and returns. The connections close when their closing handshakes have ended (within 10 s each), and a session's goroutines return then, its dispatcher with the handler it runs; each session's Done says when. Shutdown waits for the connections, not for the handlers. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned); those of what happens afterwards (the sessions' ends) are delivered.
+Close is Shutdown without waiting: it stops accepting connections and starts closing every session with status 1001, and returns. The connections close when their closing handshakes have ended (within 10 s each), and a session's goroutines return then, its dispatcher with the handler it runs; each session's Done says when. Shutdown waits for the connections and onDisconnect, not for the handlers. Close does not wait for onDisconnect: each call that runs when it returns is counted as abandoned (Stats.SessionHandlersAbandoned), the call Close is made from included; the calls for the sessions it closes start later and are not. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned); those of what happens afterwards (the sessions' ends) are delivered.
 
 Close is safe to call more than once and from multiple goroutines: every call returns nil.
 
@@ -509,7 +513,11 @@ func (s *Server) Shutdown(ctx context.Context) error
 
 Shutdown stops accepting connections and drains every session: new CALLs and SENDs to stations fail with ocpp.ErrClosed, CALLs from stations that have not started are no longer dispatched, and what is in flight (a CALL awaiting its answer, a handler that has started, a frame queued or being written) is finished, or ctx ends, or the response timeout passes, after which an answer would come too late. It then closes every session with status 1001 (going away) and waits until their connections have closed (within the bound of the closing handshake) or ctx ends.
 
-It does not wait for application code: a handler that is still running, and onConnect and onDisconnect (which may call Shutdown). What still runs is counted (Stats.Lingering) and no goroutine of the library waits for it. The observations (Metrics, the frame and decision observers, log records) queued before it returns are delivered before it returns, within what remains of ctx and at most 500 ms: what is still queued then is dropped and counted (Stats.ObservationsDropped), and a callback still running is not waited for (Stats.ObservationsAbandoned). The observations of what happens afterwards (a refusal, a session that ends later) are delivered as before.
+It then waits for the calls of onDisconnect (WithSessionHandler) that run, those of the sessions it closed included, until they have returned or ctx ends or the response timeout passes. Each call still running then is counted as abandoned (Stats.SessionHandlersAbandoned), once, and runs on. The library cannot tell the call it runs in: called from onDisconnect, Shutdown waits for that call too, and so until ctx ends or the response timeout passes, and counts it; Close from onDisconnect returns at once.
+
+It does not wait for other application code: a handler that is still running, and onConnect (which may call Shutdown). What still runs is counted (Stats.Lingering) and no goroutine of the library waits for it. The observations (Metrics, the frame and decision observers, log records) queued before it returns are delivered before it returns, within what remains of ctx and at most 500 ms: what is still queued then is dropped and counted (Stats.ObservationsDropped), and a callback still running is not waited for (Stats.ObservationsAbandoned). The observations of what happens afterwards (a refusal, a session that ends later) are delivered as before.
+
+It returns nil when the connections have closed and no call of onDisconnect runs. Otherwise it returns an error that matches ocpp.ErrClosed and ctx's error, or context.DeadlineExceeded when the response timeout passed first; the server is closed either way.
 
 #### func (Server) Station
 
@@ -550,6 +558,9 @@ type Session struct {
 
 	// registered, holds and lingering are guarded by srv.mu
 	// (Server.closed, Server.release).
+
+	// abandoned is set when a Shutdown or Close stopped waiting for the
+	// call of onDisconnect for this session (Server.abandonHandlers).
 
 }
 ```
@@ -694,6 +705,11 @@ type Stats struct {
 	// waiting for the delivery: they run on, on the delivering goroutine,
 	// and nothing queued before is delivered after them.
 	ObservationsAbandoned uint64
+	// SessionHandlersAbandoned counts the calls of onDisconnect
+	// (WithSessionHandler) that were still running when Shutdown or Close
+	// stopped waiting for them, each call once: they run on, and the
+	// session counts as Lingering until they return.
+	SessionHandlersAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
 	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
 	// AfterResponseRefused how many registrations were refused because the
