@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
@@ -45,41 +46,46 @@ func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f 
 	}
 	dctx, cancel := context.WithTimeout(ctx, e.cfg.ResponseTimeout)
 	defer cancel()
-	res := make(chan decision, 1)
+	// The decision is stored before decided is closed: one stored by the
+	// time the dispatcher looks counts, also when the deadline or the end
+	// came in the same moment.
+	var result atomic.Pointer[decision]
+	decided := make(chan struct{})
 	go func() {
 		// A Goexit of the authorizer ends this goroutine: the failure is
-		// still sent, by deferred code.
+		// still stored, by deferred code.
 		d := decision{outcome: ocpp.DecisionFailed, err: errExited}
 		defer func() {
 			if b := e.cfg.DecisionBudget; b != nil {
 				b.Release()
 			}
-			res <- d
+			result.Store(&d)
+			close(decided)
 		}()
 		d = e.decide(dctx, a, req)
 	}()
-	var d decision
 	select {
-	case d = <-res:
+	case <-decided:
 	case <-dctx.Done():
-		select {
-		case d = <-res: // decided in the same moment
-		default:
-			if ended() {
-				d = decision{outcome: ocpp.DecisionEnded, err: ocpp.ErrDecisionEnded}
-			} else {
-				d = decision{outcome: ocpp.DecisionTimedOut, err: fmt.Errorf("%w: no decision of the message authorizer within %s: %w",
-					ocpp.ErrTimeout, e.cfg.ResponseTimeout, context.DeadlineExceeded)}
-				if c := e.cfg.DecisionTimeouts; c != nil {
-					c.Add(1)
-				}
-			}
-			e.log.Warn("message refused: the message authorizer did not decide in time", "action", req.Action, "message_id", req.MessageID,
-				"outcome", d.outcome.String())
+	}
+	got := result.Load()
+	var d decision
+	switch {
+	case ended() && (got == nil || got.outcome == ocpp.DecisionAllowed):
+		// Pending, or allowed, when the connection ended: refused.
+		d = decision{outcome: ocpp.DecisionEnded, err: ocpp.ErrDecisionEnded}
+	case got != nil:
+		d = *got
+	default:
+		d = decision{outcome: ocpp.DecisionTimedOut, err: fmt.Errorf("%w: no decision of the message authorizer within %s: %w",
+			ocpp.ErrTimeout, e.cfg.ResponseTimeout, context.DeadlineExceeded)}
+		if c := e.cfg.DecisionTimeouts; c != nil {
+			c.Add(1)
 		}
 	}
-	if d.outcome == ocpp.DecisionAllowed && ended() {
-		d = decision{outcome: ocpp.DecisionEnded, err: ocpp.ErrDecisionEnded}
+	if got == nil {
+		e.log.Warn("message refused: the message authorizer did not decide in time", "action", req.Action, "message_id", req.MessageID,
+			"outcome", d.outcome.String())
 	}
 	e.observeDecision(req, d.outcome, d.err, time.Since(start))
 	if d.outcome == ocpp.DecisionAllowed {
