@@ -64,7 +64,13 @@ type tlsAcceptor struct {
 	mu       sync.Mutex
 	pending  int
 	bySource map[string]int
+	// inflight holds the handshakes in progress, each with whether it has
+	// been counted as abandoned.
+	inflight map[*handshaking]bool
 }
+
+// handshaking is one TLS handshake in progress.
+type handshaking struct{}
 
 type accepted struct {
 	conn net.Conn
@@ -85,7 +91,7 @@ func newTLSAcceptor(raw net.Listener, cfg *tls.Config, timeout time.Duration, bu
 		raw: raw, cfg: cfg, timeout: timeout, max: budget, share: shareOf(budget), log: log, metrics: metrics,
 		running: running, abandoned: abandoned,
 		ctx: ctx, cancel: cancel, out: make(chan accepted), refusals: make(chan refusal, maxQueuedRefusals),
-		bySource: make(map[string]int), accepting: make(chan struct{}),
+		bySource: make(map[string]int), inflight: make(map[*handshaking]bool), accepting: make(chan struct{}),
 	}
 	go a.accept()
 	go a.report()
@@ -108,6 +114,13 @@ func (a *tlsAcceptor) Accept() (net.Conn, error) {
 // waited for.
 func (a *tlsAcceptor) Close() error {
 	a.closeOnce.Do(func() {
+		// Counted before the end of the listener is seen, so that the
+		// counts are right when Serve returns.
+		a.mu.Lock()
+		for h := range a.inflight {
+			a.abandonLocked(h)
+		}
+		a.mu.Unlock()
 		a.cancel()
 		a.closeErr = a.raw.Close()
 		<-a.accepting
@@ -175,23 +188,36 @@ func (a *tlsAcceptor) admit(conn net.Conn) {
 func (a *tlsAcceptor) handshake(conn net.Conn, src string) {
 	ctx, cancel := context.WithTimeout(a.ctx, a.timeout)
 	defer cancel()
+	h := &handshaking{}
+	a.mu.Lock()
+	a.inflight[h] = false
+	a.mu.Unlock()
 	// The deadline closes the connection, also while a callback that
 	// ignores the context runs; the callback keeps the place until it
-	// returns. The handshake is counted as abandoned then: nothing waits
-	// for it any more.
+	// returns. The handshake is counted as abandoned then, once (Close may
+	// have counted it): nothing waits for it any more.
+	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		a.abandoned.Add(1)
+		defer close(fired)
+		a.mu.Lock()
+		a.abandonLocked(h)
+		a.mu.Unlock()
 		_ = conn.Close()
 	})
 	tc := tls.Server(conn, a.cfg)
 	err := tc.HandshakeContext(ctx)
 	if !stop() {
-		// The deadline, or Close, closed the connection.
+		// The deadline, or Close, closed the connection: once that has
+		// been counted, h may leave inflight.
+		<-fired
 		err = ctx.Err()
 	}
 	if err == nil {
 		err = a.deliver(tc)
 	}
+	a.mu.Lock()
+	delete(a.inflight, h)
+	a.mu.Unlock()
 	a.release(src)
 	if err != nil {
 		_ = conn.Close()
@@ -207,6 +233,14 @@ func (a *tlsAcceptor) deliver(conn net.Conn) error {
 		return nil
 	case <-a.ctx.Done():
 		return ocpp.ErrClosed
+	}
+}
+
+// abandonLocked counts the handshake h as abandoned, once. a.mu is held.
+func (a *tlsAcceptor) abandonLocked(h *handshaking) {
+	if !a.inflight[h] {
+		a.inflight[h] = true
+		a.abandoned.Add(1)
 	}
 }
 
