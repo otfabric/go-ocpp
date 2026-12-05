@@ -943,8 +943,8 @@ func (c *Client) Send(ctx context.Context, action string, req any) error {
 // observers, log records) queued before it returns are delivered before it
 // returns, within 500 ms: what is still queued then is dropped and counted
 // (Stats().ObservationsDropped), and a callback still running is not
-// waited for. Every other call, during or after that one, returns nil at
-// once and does nothing. Done is closed once everything has returned.
+// waited for (Stats().ObservationsAbandoned). Every other call, during or
+// after that one, returns nil at once and does nothing. Done is closed once everything has returned.
 // Close reports Closed to the state handler from a goroutine of the
 // library, after the changes before it, and does not wait for it.
 func (c *Client) Close() error { return c.close(obsq.CloseBound) }

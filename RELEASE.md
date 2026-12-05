@@ -49,8 +49,10 @@ says what to check.
   goroutine; it no longer closes the connection. The client's `Close` and
   `Shutdown` and the server's `Shutdown` deliver what is queued before
   they return, within 500 ms (and the context of `Shutdown`); past that,
-  what is still queued is dropped and counted. The server's `Close` drops
-  and counts what is queued when it returns.
+  what is still queued is dropped and counted
+  (`Stats().ObservationsDropped`), and a callback still running is counted
+  as abandoned (`Stats().ObservationsAbandoned`). The server's `Close`
+  drops and counts what is queued when it returns, the same way.
 - The message authorizer's decision about an incoming message runs on a
   goroutine of its own with the response timeout as its context's
   deadline, and is waited for at most that long: past it the message is
@@ -152,7 +154,8 @@ Neither switches over `DecisionOutcome`.
   `TestHandshakeCompletedDuringShutdown`. `client`:
   `TestClosedBeforeRedialDoesNotDial`. `e2e/settle_test.go`:
   `TestCloseDeliversQueuedObservations`,
-  `TestCloseDropsObservationsPastItsBound`. `internal/obsq`: the queue and
+  `TestCloseDropsObservationsPastItsBound`,
+  `TestServerCloseDropsQueuedObservations`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except

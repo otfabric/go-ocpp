@@ -4,8 +4,10 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -124,7 +126,11 @@ func TestCloseDropsObservationsPastItsBound(t *testing.T) {
 	if d := time.Since(start); d > isoBound {
 		t.Fatalf("Close took %v with a metrics callback blocked", d)
 	}
-	dropped := c.Stats().ObservationsDropped
+	st := c.Stats()
+	dropped := st.ObservationsDropped
+	if st.ObservationsAbandoned != 1 {
+		t.Fatalf("%d observation callbacks abandoned, want the blocked one", st.ObservationsAbandoned)
+	}
 	<-c.Done()
 	made := dials.Load() - 1
 	close(m.gate)
@@ -134,7 +140,85 @@ func TestCloseDropsObservationsPastItsBound(t *testing.T) {
 	if int64(dropped) < made-1 {
 		t.Fatalf("%d observations dropped, %d attempts made", dropped, made)
 	}
-	if d := c.Stats().ObservationsDropped; d != dropped {
-		t.Fatalf("%d observations dropped after Close returned, %d when it returned", d, dropped)
+	if st := c.Stats(); st.ObservationsDropped != dropped || st.ObservationsAbandoned != 1 {
+		t.Fatalf("after Close returned: %d dropped, %d abandoned; when it returned: %d, 1", st.ObservationsDropped, st.ObservationsAbandoned, dropped)
+	}
+}
+
+// The server's Close does not wait for the observations: what is queued
+// when it returns is dropped and counted, a callback that runs is counted
+// as abandoned, and nothing queued before Close is delivered after it. The
+// observations of what follows (a refusal) are delivered.
+func TestServerCloseDropsQueuedObservations(t *testing.T) {
+	noLeak(t)
+	gate := make(chan struct{})
+	var frames atomic.Int64
+	entered := make(chan struct{})
+	var once sync.Once
+	observe := func(ocpp.ConnInfo, ocpp.Direction, []byte) {
+		if frames.Add(1) == 1 {
+			once.Do(func() { close(entered) })
+			<-gate
+		}
+	}
+	refused := make(chan error, 1)
+	m := &refusalMetrics{refused: refused}
+	srv, base := csms(t, nil, server.WithHandler(ocpp.V16, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
+		server.WithFrameObserver(observe), server.WithMetrics(m))
+	t.Cleanup(func() { closeOnce(gate) })
+	c := station(t, base+"CS1", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	connect(t, c)
+	for range 3 { // six frames: the first blocks the delivery, the others queue
+		if err := c.Call(context.Background(), "Heartbeat", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-entered
+	before := srv.Stats()
+	_ = srv.Close()
+	st := srv.Stats()
+	if st.ObservationsAbandoned != 1 {
+		t.Fatalf("%d observation callbacks abandoned by Close, want the blocked one", st.ObservationsAbandoned)
+	}
+	if st.ObservationsDropped < before.ObservationsDropped+5 {
+		t.Fatalf("%d observations dropped by Close, want the five queued frames at least", st.ObservationsDropped-before.ObservationsDropped)
+	}
+	closeOnce(gate)
+	// A refusal after Close is observed after the frames queued before it:
+	// once it is, none of them was delivered.
+	late := station(t, base+"LATE", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	if err := connectErr(late, 5*time.Second); err == nil {
+		t.Fatal("a station admitted after Close")
+	}
+	select {
+	case err := <-refused:
+		if !errors.Is(err, ocpp.ErrClosed) {
+			t.Fatalf("refusal after Close: %v, want ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refusal after Close was not observed")
+	}
+	if n := frames.Load(); n != 1 {
+		t.Fatalf("%d frames observed, want only the one that was running at Close", n)
+	}
+}
+
+type refusalMetrics struct {
+	ocpp.NopMetrics
+	refused chan error
+}
+
+func (m *refusalMetrics) OnConnectFailed(_ ocpp.ConnInfo, err error) {
+	select {
+	case m.refused <- err:
+	default:
+	}
+}
+
+func closeOnce(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+		close(ch)
 	}
 }

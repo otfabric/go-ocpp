@@ -134,9 +134,11 @@ same connection.
   before them before they return, within their bound (500 ms, and what
   remains of the context of `Shutdown`); what is still queued then is
   dropped and counted (`Stats().ObservationsDropped`, not announced), and
-  a callback still running is not waited for: it is the only one that may
-  still run after they return. The server's `Close` waits for none: what
-  is queued when it returns is dropped and counted. Observations of what
+  a callback still running is not waited for: it is counted as abandoned
+  (`Stats().ObservationsAbandoned`), and it is the only one that may still
+  run after they return. The server's `Close` waits for none: what is
+  queued when it returns is dropped and counted the same way, and a
+  callback that runs is counted as abandoned. Observations of what
   happens afterwards (a refusal by a server that was shut down, a session
   that ends later) are delivered as before. The
   counts in `Stats()` (sessions, lingering sessions, dropped

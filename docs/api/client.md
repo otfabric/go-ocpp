@@ -109,7 +109,7 @@ func (c *Client) Close() error
 
 Close closes the connection and stops reconnecting. Pending calls fail with ocpp.ErrClosed, and so does every Connect, Call and Send after it.
 
-Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer and pinger have returned (within the bound of the closing handshake), and the supervisor that redials, unless it is dialing: a dial runs the application's transport and TLS callbacks, and is not waited for. It does not wait for application code: a handler that is running, and so the dispatcher that runs it (Close may be called from a handler), functions registered with ocpp.AfterResponse, the state handler. The observations (metrics callbacks, the frame and decision observers, log records) queued before it returns are delivered before it returns, within 500 ms: what is still queued then is dropped and counted (Stats().ObservationsDropped), and a callback still running is not waited for. Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything has returned. Close reports Closed to the state handler from a goroutine of the library, after the changes before it, and does not wait for it.
+Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer and pinger have returned (within the bound of the closing handshake), and the supervisor that redials, unless it is dialing: a dial runs the application's transport and TLS callbacks, and is not waited for. It does not wait for application code: a handler that is running, and so the dispatcher that runs it (Close may be called from a handler), functions registered with ocpp.AfterResponse, the state handler. The observations (metrics callbacks, the frame and decision observers, log records) queued before it returns are delivered before it returns, within 500 ms: what is still queued then is dropped and counted (Stats().ObservationsDropped), and a callback still running is not waited for (Stats().ObservationsAbandoned). Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything has returned. Close reports Closed to the state handler from a goroutine of the library, after the changes before it, and does not wait for it.
 
 #### func (Client) Connect
 
@@ -476,7 +476,15 @@ type Stats struct {
 	// them was full: an observation callback or log handler was slower
 	// than what was observed. The next delivery after a drop logs, at
 	// Warn, how many.
+	// It also counts, not announced, what was still queued when
+	// Close or Shutdown stopped waiting for the delivery (OBSERVABILITY.md,
+	// After Close).
 	ObservationsDropped uint64
+	// ObservationsAbandoned counts the observation callbacks (or log
+	// handler calls) that were still running when Close or Shutdown stopped
+	// waiting for the delivery: they run on, on the delivering goroutine,
+	// and nothing queued before is delivered after them.
+	ObservationsAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
 	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
 	// AfterResponseRefused how many registrations were refused because the

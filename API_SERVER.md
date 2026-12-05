@@ -63,7 +63,8 @@ func (s *Server) Stats() Stats // the server's own counts; calls no application 
 
 type Stats struct {
     Sessions, Lingering                    int    // registered; ended with application code still running
-    ObservationsDropped                    uint64 // observations the bounded queue could not hold
+    ObservationsDropped                    uint64 // observations the bounded queue could not hold, or left queued at Shutdown or Close
+    ObservationsAbandoned                  uint64 // observation callbacks still running when Shutdown or Close stopped waiting
     AfterResponseRunning                   int
     AfterResponseRefused                   uint64 // AfterResponse returned false (WithMaxAfterResponse)
     DecisionsRunning                       int    // the message authorizer's, abandoned ones included
@@ -304,7 +305,8 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   The observations queued before it returns are delivered before it
   returns, within what remains of ctx and at most 500 ms; what is still
   queued then is dropped and counted (`Stats().ObservationsDropped`), and
-  a callback still running is not waited for. Observations of what
+  a callback still running is not waited for (counted,
+  `Stats().ObservationsAbandoned`). Observations of what
   happens afterwards (a refusal, a session that ends later) are delivered
   as before.
   `ListenAndServe` and `Serve` then return `ocpp.ErrClosed`.
@@ -312,8 +314,9 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   written are dropped, and it returns before the connections have closed
   (each session's `Done` says when its goroutines have returned).
   Observations still queued when it returns are dropped and counted
-  (`Stats().ObservationsDropped`); those of the sessions' ends, later, are
-  delivered. It is
+  (`Stats().ObservationsDropped`), a callback that runs is counted as
+  abandoned (`Stats().ObservationsAbandoned`); those of the sessions' ends,
+  later, are delivered. It is
   safe to call more than once and from multiple goroutines, and returns
   nil.
 - `Session.Shutdown(ctx)` is the same for one session: it drains it

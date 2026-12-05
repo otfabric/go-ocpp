@@ -751,7 +751,7 @@ func (s *Server) Serve(ln net.Listener) error {
 // records) queued before it returns are delivered before it returns,
 // within what remains of ctx and at most 500 ms: what is still queued then
 // is dropped and counted (Stats.ObservationsDropped), and a callback still
-// running is not waited for. The observations of what happens afterwards
+// running is not waited for (Stats.ObservationsAbandoned). The observations of what happens afterwards
 // (a refusal, a session that ends later) are delivered as before.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
@@ -795,8 +795,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // handler it runs; each session's Done says when. Shutdown waits for the
 // connections, not for the handlers. Close does not wait for the
 // observations either: those still queued when it returns are dropped and
-// counted (Stats.ObservationsDropped); those of what happens afterwards
-// (the sessions' ends) are delivered.
+// counted (Stats.ObservationsDropped), and a callback that runs is counted
+// as abandoned (Stats.ObservationsAbandoned); those of what happens
+// afterwards (the sessions' ends) are delivered.
 //
 // Close is safe to call more than once and from multiple goroutines: every
 // call returns nil.

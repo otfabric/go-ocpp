@@ -331,8 +331,8 @@ func TestSettle(t *testing.T) {
 	for range 3 {
 		q.Post("m", 0, func() { ran.Add(1) })
 	}
-	if n := q.Settle(time.Hour); n != 0 || ran.Load() != 3 {
-		t.Fatalf("Settle dropped %d, %d of 3 delivered", n, ran.Load())
+	if n := q.Settle(time.Hour); n != 0 || ran.Load() != 3 || q.Abandoned() != 0 {
+		t.Fatalf("Settle dropped %d, abandoned %d, %d of 3 delivered", n, q.Abandoned(), ran.Load())
 	}
 
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -341,8 +341,8 @@ func TestSettle(t *testing.T) {
 	for range 4 {
 		q.Post("m", 0, func() { ran.Add(1) })
 	}
-	if n := q.Settle(time.Millisecond); n != 4 || q.Dropped() != 4 {
-		t.Fatalf("Settle past its bound dropped %d (counted %d), want 4", n, q.Dropped())
+	if n := q.Settle(time.Millisecond); n != 4 || q.Dropped() != 4 || q.Abandoned() != 1 {
+		t.Fatalf("Settle past its bound dropped %d (counted %d), abandoned %d, want 4 and 1", n, q.Dropped(), q.Abandoned())
 	}
 	close(release)
 	eventually(t, "the queue to be idle", q.Idle)
@@ -357,8 +357,8 @@ func TestSettle(t *testing.T) {
 	q.Post("blocks", 0, func() { close(entered); <-release })
 	<-entered
 	q.Post("m", 0, func() {})
-	if n := q.Settle(0); n != 1 {
-		t.Fatalf("Settle(0) dropped %d, want 1", n)
+	if n := q.Settle(0); n != 1 || q.Abandoned() != 2 {
+		t.Fatalf("Settle(0) dropped %d, abandoned %d in all, want 1 and 2", n, q.Abandoned())
 	}
 	close(release)
 	eventually(t, "the queue to be idle", q.Idle)

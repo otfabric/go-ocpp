@@ -17,7 +17,15 @@ type Stats struct {
 	// because the bounded queue that delivers them was full: an
 	// observation callback or log handler was slower than what was
 	// observed. The next delivery after a drop logs, at Warn, how many.
+	// It also counts, not announced, what was still queued when
+	// Shutdown or Close stopped waiting for the delivery (OBSERVABILITY.md,
+	// After Close).
 	ObservationsDropped uint64
+	// ObservationsAbandoned counts the observation callbacks (or log
+	// handler calls) that were still running when Shutdown or Close stopped
+	// waiting for the delivery: they run on, on the delivering goroutine,
+	// and nothing queued before is delivered after them.
+	ObservationsAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
 	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
 	// AfterResponseRefused how many registrations were refused because the
@@ -41,13 +49,14 @@ func (s *Server) Stats() Stats {
 	sessions, lingering := len(s.sessions), s.lingering
 	s.mu.Unlock()
 	return Stats{
-		Sessions:             sessions,
-		Lingering:            lingering,
-		ObservationsDropped:  s.obs.Dropped(),
-		AfterResponseRunning: s.after.Running(),
-		AfterResponseRefused: s.after.Refused(),
-		DecisionsRunning:     s.decisions.Running(),
-		DecisionsRefused:     s.decisions.Refused(),
-		DecisionsTimedOut:    s.decisionTimeouts.Load(),
+		Sessions:              sessions,
+		Lingering:             lingering,
+		ObservationsAbandoned: s.obs.Abandoned(),
+		ObservationsDropped:   s.obs.Dropped(),
+		AfterResponseRunning:  s.after.Running(),
+		AfterResponseRefused:  s.after.Refused(),
+		DecisionsRunning:      s.decisions.Running(),
+		DecisionsRefused:      s.decisions.Refused(),
+		DecisionsTimedOut:     s.decisionTimeouts.Load(),
 	}
 }

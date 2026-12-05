@@ -55,6 +55,8 @@ type Queue struct {
 
 	dropped   atomic.Uint64
 	delivered atomic.Uint64
+	abandoned atomic.Uint64
+	busy      atomic.Bool // a callback runs on the delivering goroutine
 
 	// OnDrop, when set, is called on the delivering goroutine, before the
 	// next observation, with the number dropped since the last call.
@@ -102,6 +104,10 @@ func (q *Queue) Post(what string, size int, fn func()) bool {
 // Dropped returns how many observations have been dropped.
 func (q *Queue) Dropped() uint64 { return q.dropped.Load() }
 
+// Abandoned returns how many callbacks Settle has stopped waiting for while
+// they ran.
+func (q *Queue) Abandoned() uint64 { return q.abandoned.Load() }
+
 // Delivered returns how many observations have been delivered.
 func (q *Queue) Delivered() uint64 { return q.delivered.Load() }
 
@@ -115,9 +121,9 @@ func (q *Queue) Idle() bool {
 // Settle waits, at most bound, until everything queued has been delivered,
 // and then drops what is still queued: it is counted as dropped (Dropped),
 // and not announced, since nothing that follows may be delivered. A
-// callback that is still running is not waited for past bound. Settle
-// returns how many it dropped. Observations posted afterwards are delivered
-// as before.
+// callback that is still running then is not waited for: it is counted as
+// abandoned (Abandoned). Settle returns how many it dropped. Observations
+// posted afterwards are delivered as before.
 func (q *Queue) Settle(bound time.Duration) int {
 	q.mu.Lock()
 	if !q.running {
@@ -134,6 +140,9 @@ func (q *Queue) Settle(bound time.Duration) int {
 			return 0
 		case <-t.C:
 		}
+	}
+	if q.busy.Load() {
+		q.abandoned.Add(1)
 	}
 	q.mu.Lock()
 	n := len(q.items)
@@ -195,6 +204,8 @@ func (q *Queue) work() {
 
 // run calls fn and recovers a panic.
 func (q *Queue) run(what string, fn func()) {
+	q.busy.Store(true)
+	defer q.busy.Store(false) // after the panic report, a callback too
 	defer func() {
 		if r := recover(); r != nil && q.OnPanic != nil {
 			stack := debug.Stack()
