@@ -136,9 +136,11 @@ For both:
   refuses, is logged at Error and reported as `DecisionFailed`. A decision
   that allows after the event that ends it refuses
   (`ocpp.ErrDecisionEnded`, `DecisionEnded`): for the authenticator the
-  end of the station's request or the start of `Shutdown`, for the
-  message authorizer the end of the connection, which refuses a pending
-  decision at once. `Drain` and `Shutdown` of a session do not end a
+  end of the station's request or the start of `Shutdown` or `Close`, for
+  the message authorizer the end of the connection; either refuses a
+  pending decision at once. A refusal whose error panics or calls
+  `runtime.Goexit` while the library reads it still refuses: the
+  authenticator's with HTTP 500, a CALL's with `InternalError`. `Drain` and `Shutdown` of a session do not end a
   pending message decision: what was received before the drain is decided
   and handled, the SENDs received before the end of the connection
   included, which are still delivered, and still decided, after it.
@@ -148,8 +150,12 @@ For both:
   abandoned callback holds a unit of a budget (the server's
   `WithMaxStations`, an eighth per station; the client's 16) until it
   returns, and with none free a message is refused at once without asking
-  (`Stats().DecisionsRefused`). The `Authenticator` has the handshake
-  timeout.
+  (`Stats().DecisionsRefused`). The `Authenticator` is waited for at most
+  the handshake timeout and then refused with HTTP 503
+  (`DecisionTimedOut`, counted in `Stats().AuthenticationsAbandoned`);
+  the abandoned call holds its place in `WithMaxStations` until it
+  returns (`Stats().AuthenticationsRunning`), and its decision is
+  ignored.
 - Before the effect, on every path: an incoming message is decided before
   its handler on every version and for every action, including the 2.1
   SENDs and actions without a handler; an outgoing one before it is
@@ -177,16 +183,22 @@ For both:
   is the proxy, so the share then limits all stations behind it together:
   the application should limit per client in the proxy, in front of the
   server.
-- Goroutine and holds: the authenticator runs on the station's HTTP
-  request goroutine, with the request's context, holding no lock of the
-  server's. The message authorizer runs for an incoming message on the
-  connection's dispatcher goroutine (one at a time: while it runs, the
+- Goroutine and holds: the authenticator runs on a goroutine of its own,
+  with a context derived from the request's that also ends at the
+  handshake timeout and at `Shutdown` or `Close`, holding no lock of the
+  server's; the station's request waits for it within those bounds. The
+  message authorizer runs for an incoming message on the connection's
+  dispatcher goroutine (one at a time: while it runs, the
   connection's next incoming message waits, outgoing calls do not), with
   the connection's context, and for an outgoing one on the caller's
   goroutine with the caller's context; it holds no lock either. It may
   call `Close` or `Shutdown` on its peer; the message is then refused.
 - Every decision is reported to `WithDecisionObserver` (`ocpp.Decision`)
-  and logged ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)).
+  and logged ([OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts)),
+  through the bounded queue of observations, in places that ordinary
+  observations and floods of early refusals cannot take, by a goroutine
+  that a blocked ordinary consumer does not hold up (OBS-R03); what is
+  lost anyway is counted apart (`Stats().SecurityObservationsDropped`) ([OBSERVABILITY.md](OBSERVABILITY.md#what-can-be-lost)).
 
 To end a grant: close the session (`Server.Station(id).Close()`); the
 station must then be admitted again. A message authorizer that consults

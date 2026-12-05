@@ -210,3 +210,16 @@ func TestCloseWhileRateLimited(t *testing.T) {
 		t.Fatalf("%d CALLs handled", n)
 	}
 }
+
+// The refusal of an incoming message reads as the sentinel and the
+// decision's error, and matches both.
+func TestNotAuthorizedError(t *testing.T) {
+	cause := errors.New("station blocked")
+	err := error(notAuthorized{cause})
+	if !errors.Is(err, ocpp.ErrNotAuthorized) || !errors.Is(err, cause) {
+		t.Fatalf("errors.Is: %v", err)
+	}
+	if want := ocpp.ErrNotAuthorized.Error() + ": station blocked"; err.Error() != want {
+		t.Fatalf("Error() = %q, want %q", err.Error(), want)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
@@ -43,7 +44,7 @@ func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f 
 	if b := e.cfg.DecisionBudget; b != nil && !b.Acquire() {
 		derr := fmt.Errorf("%w: no capacity for a decision of the message authorizer", ocpp.ErrBusy)
 		e.observeDecision(req, ocpp.DecisionTimedOut, derr, time.Since(start))
-		return fmt.Errorf("%w: %w", ocpp.ErrNotAuthorized, derr)
+		return notAuthorized{derr}
 	}
 	dctx, cancel := context.WithTimeout(ctx, e.cfg.ResponseTimeout)
 	defer cancel()
@@ -80,8 +81,12 @@ func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f 
 	var d decision
 	switch {
 	case ended() && (got == nil || got.outcome == ocpp.DecisionAllowed):
-		// Pending, or allowed, when the connection ended: refused.
+		// Pending, or allowed, when the connection ended: refused. One
+		// still pending is abandoned: it runs on, holding its unit.
 		d = decision{outcome: ocpp.DecisionEnded, err: ocpp.ErrDecisionEnded}
+		if c := e.cfg.DecisionsAbandoned; c != nil && got == nil {
+			c.Add(1)
+		}
 	case got != nil:
 		d = *got
 	default:
@@ -99,8 +104,17 @@ func (e *Endpoint) authorizeIncoming(ctx context.Context, info ocpp.CallInfo, f 
 	if d.outcome == ocpp.DecisionAllowed {
 		return nil
 	}
-	return fmt.Errorf("%w: %w", ocpp.ErrNotAuthorized, d.err)
+	return notAuthorized{d.err}
 }
+
+// notAuthorized is the refusal of an incoming message: it wraps
+// ocpp.ErrNotAuthorized and the decision's error without calling any
+// method of it, which is application code; what inspects it does so where
+// a panic or runtime.Goexit of that code is contained (answer).
+type notAuthorized struct{ err error }
+
+func (n notAuthorized) Error() string   { return ocpp.ErrNotAuthorized.Error() + ": " + n.err.Error() }
+func (n notAuthorized) Unwrap() []error { return []error{ocpp.ErrNotAuthorized, n.err} }
 
 // authorizeOutgoing asks the message authorizer about an outgoing CALL or
 // SEND, on the caller's goroutine, before it waits for the outgoing slot
@@ -161,13 +175,23 @@ func (e *Endpoint) decide(ctx context.Context, a ocpp.MessageAuthorizer, req ocp
 	return decision{outcome: ocpp.DecisionAllowed}
 }
 
+// securityContext is the context of the log records of security facts.
+func (e *Endpoint) securityContext() context.Context {
+	if ctx := e.cfg.SecurityContext; ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 // observeDecision reports a decision to the decision observer and the log.
 func (e *Endpoint) observeDecision(req ocpp.MessageRequest, outcome ocpp.DecisionOutcome, err error, d time.Duration) {
 	if outcome == ocpp.DecisionAllowed {
 		e.log.Debug("message allowed", "action", req.Action, "message_id", req.MessageID, "direction", req.Direction.String())
 	} else {
-		e.log.Info("message refused", "action", req.Action, "message_id", req.MessageID, "direction", req.Direction.String(),
-			"outcome", outcome.String(), "error", err)
+		// A refusal is a security fact: its record is logged with the
+		// context the owner marks those with (Config.SecurityContext).
+		e.log.Log(e.securityContext(), slog.LevelInfo, "message refused", "action", req.Action,
+			"message_id", req.MessageID, "direction", req.Direction.String(), "outcome", outcome.String(), "error", err)
 	}
 	if o := e.cfg.DecisionObserver; o != nil {
 		o(ocpp.Decision{Info: req.CallInfo, Send: req.Send, Outcome: outcome, Err: err, Duration: d})

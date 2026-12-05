@@ -106,11 +106,9 @@ func WithoutAuthentication() Option { return func(o *options) { o.noAuth = true 
 // and the response timeout, and counts a call it stops waiting for
 // (Stats.SessionHandlersAbandoned). A
 // session whose onConnect or onDisconnect still runs after it has ended
-// still counts against WithMaxStations (Stats.Lingering). An onConnect
-// that does not return normally is recovered and logged with its stack,
-// and the session goes on; onDisconnect is not recovered by the server:
-// the HTTP server that runs the request does that, when the session is
-// already removed.
+// still counts against WithMaxStations (Stats.Lingering). An onConnect or
+// onDisconnect that does not return normally is recovered and logged with
+// its stack; after onConnect the session goes on.
 func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, error)) Option {
 	return func(o *options) { o.onConnect, o.onDisconnect = onConnect, onDisconnect }
 }
@@ -156,7 +154,11 @@ func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = 
 
 // WithHandshakeTimeout bounds the TLS handshake and reading the HTTP
 // request headers when the server listens itself (ListenAndServe, Serve),
-// and the context of the Authenticator, whoever listens.
+// and the context of the Authenticator and the request's wait for it, and
+// the closing handshake with a station that offered no supported
+// subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or
+// negative: no value makes the wait unbounded). A connection that does not
+// become a session is closed within it.
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *options) { o.handshakeTimeout = d }
 }
@@ -225,8 +227,9 @@ func WithOriginPatterns(patterns ...string) Option {
 // connection waits too, and with it the pongs (see WithPingInterval). While
 // a CALL of the server awaits its answer, reading goes on, so that the
 // answer is received, and the messages read are queued beyond that, up to
-// 256 messages or 16 times the message size limit; a station that sends
-// more than that while its answer is awaited has its connection closed with
+// 256 messages or 16 times the message size limit. Past that, while the
+// answer is awaited, a SEND of the station is dropped, logged at Warn and
+// counted (Stats.SendsDropped), and a CALL closes the connection with
 // status 1008 (policy violation). Zero (the default) sets no limit. perSecond must
 // be a finite number and not negative, or New returns ErrInvalidOption; a
 // rate may be as low as one message in many hours.

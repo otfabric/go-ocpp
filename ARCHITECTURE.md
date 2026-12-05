@@ -200,8 +200,10 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
 ## The engine
 
 `internal/engine` implements one RPC endpoint over one WebSocket connection.
-`client.Client` owns one engine at a time (a new one after each reconnect).
-`server.Session` owns exactly one.
+`client.Client` owns one engine at a time (a new one after each reconnect:
+the supervisor redials once the old one's reader, writer and pinger have
+returned, `IODone`, without waiting for a handler its dispatcher still
+runs). `server.Session` owns exactly one.
 
 ```text
              ┌──────────── engine.Endpoint ──────────────┐
@@ -220,8 +222,11 @@ its own. A `Frame` owns its memory: `Decode` copies what it keeps, and
   pong), unless a CALL of this end awaits its response: then it goes on
   reading, so that the response is never reported as a timeout, and queues
   what it reads beyond the 16, up to 256 messages or 16 times the frame
-  size limit; a peer that sends more meanwhile has its connection closed
-  with 1008 (`internal/engine/loops.go` `enqueue`).
+  size limit. Past that a SEND is dropped, logged and counted
+  (`Stats().SendsDropped`; a SEND may be sent at any time, also while a
+  CALL is outstanding), and a CALL closes the connection with 1008 (a
+  peer has at most one outstanding) (`internal/engine/loops.go`
+  `enqueue`).
 - **Pinger.** With `WithPingInterval`, one goroutine sends a WebSocket ping
   every interval and gives the connection up when the pong does not arrive
   within it. A pong is read by the reader only, so a ping whose interval the
@@ -611,14 +616,21 @@ if ok {
   ocppctl's trace and replay features need it (R13).
 - **Decisions.** `WithDecisionObserver` receives every decision of the
   server's `Authenticator` and of the message authorizer, with its outcome
-  (allowed, refused, failed, ended), error and duration.
+  (allowed, refused, failed, ended, timed out), error and duration.
 - **Observations off the workers.** Metrics, frame observers, decision
   observers and the logger are wrapped in `internal/obsq` when set: each
   observation is posted to one bounded queue per client or server (1024
-  entries, 4 MiB) and delivered in order by one goroutine of the library,
-  which exists only while there is something to deliver. What does not fit
+  entries, 4 MiB) in two lanes, security facts and the rest, each
+  delivered in order by a goroutine of the library that exists only while
+  there is something to deliver (OBS-R03: a blocked ordinary consumer
+  does not hold up security facts). What does not fit
   is dropped and counted (`Stats().ObservationsDropped`), and the next
-  delivery logs the gap. A panic is recovered and logged; a `Goexit` ends
+  delivery logs the gap. Each observation has a class: the last 32 places
+  are kept for security facts (decisions, authentication results, refused
+  messages), and the server's reports of refusals before the
+  `Authenticator` hold at most an eighth of the queue per source and
+  reason, past which they are counted (`Stats().ObservationsCoalesced`)
+  and announced once none of them is queued. A panic is recovered and logged; a `Goexit` ends
   only the delivering goroutine. Nothing is wrapped when they are unset, so
   the unset path costs nothing. The client's state handler, `OnConnect`
   and `OnDisconnect` are reported in order through the delivery token
@@ -630,10 +642,11 @@ if ok {
   and finds no delivery running reports the queue on its own goroutine
   (`Connect`), or on a goroutine of the library (the supervisor, `Close`);
   a change made from the state handler is only appended. The queue is
-  bounded: at 16 waiting changes `Connect` fails with `ErrBusy`, and the
-  supervisor waits (or `Close` ends the wait) before it reports the next
-  loss. A `runtime.Goexit` in a callback passes the token to a new
-  goroutine.
+  bounded: at 16 waiting changes `Connect` fails with `ErrBusy`, and a
+  change the supervisor or `Close` records drops the oldest one waiting
+  (logged, `Stats().StateChangesDropped`): the supervisor never waits for
+  the state handler. A `runtime.Goexit` in a callback passes the token to
+  a new goroutine.
 
 [OBSERVABILITY.md](OBSERVABILITY.md) has the details.
 

@@ -88,7 +88,7 @@ Sentinel errors shared by the client, the server and the version packages. They 
 var ErrDecisionEnded = errors.New("ocpp: decision returned after the connection ended")
 ```
 
-ErrDecisionEnded is the error of a decision ended by the event that ends a pending decision: the connection of an incoming CALL or SEND ended while its MessageAuthorizer ran (refused at once, and so is an allow returned later), or, on the server, the station's HTTP request ended or Shutdown began while the Authenticator ran and it then allowed. The operation is refused. Decision.Err wraps it; see MessageAuthorizer.
+ErrDecisionEnded is the error of a decision ended by the event that ends a pending decision: the connection of an incoming CALL or SEND ended while its MessageAuthorizer ran (refused at once, and so is an allow returned later), or, on the server, the station's HTTP request ended or Shutdown or Close began while the Authenticator ran (refused at once, with HTTP 503; its decision is ignored). The operation is refused. Decision.Err wraps it; see MessageAuthorizer.
 
 ```go
 var ErrInvalidMessage = errors.New("ocpp: invalid message")
@@ -287,7 +287,7 @@ It reports the stage "decided" and no later one: an allowed incoming CALL is rep
 type DecisionObserver func(Decision)
 ```
 
-DecisionObserver receives every decision of the decision points of a client or server (WithDecisionObserver), allowed ones included. It is called after the decision, on the goroutine of the client or server that delivers the observations from a bounded queue, like Metrics: never on the goroutine that decided, which does not wait for it. What does not fit the queue is dropped and counted (the client's and server's Stats), and the next delivery logs how many.
+DecisionObserver receives every decision of the decision points of a client or server (WithDecisionObserver), allowed ones included. It is called after the decision, on the goroutine of the client or server that delivers the security facts from a bounded queue, in order, one at a time: never on the goroutine that decided, which does not wait for it, and not behind the ordinary observations, so a Metrics callback or frame observer that blocks does not hold it up. What does not fit the queue is dropped and counted (the client's and server's Stats, SecurityObservationsDropped), and the next delivery logs how many.
 
 It cannot change an outcome: the decision is taken before it is called, and one that panics is recovered and logged. The Decision is the observer's own copy.
 
@@ -308,12 +308,15 @@ const (
 	// DecisionFailed: it panicked or called runtime.Goexit; refused.
 	DecisionFailed
 	// DecisionEnded: it allowed after the event that ends a pending
-	// decision (ErrDecisionEnded); refused.
+	// decision, or had not returned by then (ErrDecisionEnded); refused.
+	// For the server's Authenticator the events are the end of the
+	// station's request and the start of Shutdown or Close.
 	DecisionEnded
 	// DecisionTimedOut: a MessageAuthorizer deciding an incoming CALL or
 	// SEND did not return within the response timeout, or no capacity was
-	// free to ask it (ErrBusy); refused without waiting for it. Err wraps
-	// ErrTimeout and context.DeadlineExceeded, or ErrBusy.
+	// free to ask it (ErrBusy); or the server's Authenticator did not
+	// return within the handshake timeout. Refused without waiting for it.
+	// Err wraps ErrTimeout and context.DeadlineExceeded, or ErrBusy.
 	DecisionTimedOut
 )
 ```
@@ -430,7 +433,7 @@ The CALLERROR error codes of OCPP-J 1.6 §4.2.3 and OCPP 2.0.1/2.1 Part 4 §4.3.
 type FrameObserver func(info ConnInfo, dir Direction, frame []byte)
 ```
 
-FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It is called with a copy of the frame, which it owns, on a goroutine of the client or server that delivers the observations from a bounded queue, in order, one at a time: never on a connection's goroutines, so one that is slow or blocks holds up no connection. What does not fit the queue is dropped and counted (the client's and server's Stats), and the next delivery logs how many, at Warn. One that panics is recovered and logged; one that calls runtime.Goexit ends only the delivering goroutine, and another goes on.
+FrameObserver sees every OCPP-J frame sent or received, as raw JSON. It is called with a copy of the frame, which it owns, on a goroutine of the client or server that delivers the ordinary observations from a bounded queue, in order, one at a time: never on a connection's goroutines, so one that is slow or blocks holds up no connection. What does not fit the queue is dropped and counted (the client's and server's Stats), and the next delivery logs how many, at Warn. One that panics is recovered and logged; one that calls runtime.Goexit ends only the delivering goroutine, and another goes on.
 
 ### type Interceptor
 
@@ -557,7 +560,7 @@ type Metrics interface {
 }
 ```
 
-Metrics receives events for metrics. The callbacks are called on a goroutine of the client or server that delivers the observations from a bounded queue, in the order they happened, one at a time: never on the goroutine where the event happens (a connection's reader, writer, pinger or dispatcher, the goroutine of a Call, Send or Close, the client's supervisor, the HTTP request of a station's handshake, the accept loop), so a callback that is slow or blocks holds up none of them. What does not fit the queue is dropped and counted (the client's and server's Stats), and the next delivery logs how many, at Warn. The exception is the client's OnConnect and OnDisconnect, which are reported like its state changes, without its lock and in order with them (client.WithStateHandler). A callback that panics is recovered and logged with its stack: a callback cannot change an outcome. One that calls runtime.Goexit ends only the goroutine it runs on, and another goes on with the next.
+Metrics receives events for metrics. An implementation must be safe for concurrent use: its callbacks may run at the same time on different goroutines. They are called on the goroutines of the client or server that deliver the observations from a bounded queue: the ordinary observations in the order they happened, one at a time, and the security facts among them (the server's OnConnectFailed for a station that reached the Authenticator) in the order they were queued, one at a time, by a goroutine of their own; the order between the two is not kept. Never on the goroutine where the event happens (a connection's reader, writer, pinger or dispatcher, the goroutine of a Call, Send or Close, the client's supervisor, the HTTP request of a station's handshake, the accept loop), so a callback that is slow or blocks holds up none of them. What does not fit the queue is dropped and counted (the client's and server's Stats), and the next delivery logs how many, at Warn. The exception is the client's OnConnect and OnDisconnect, which are reported like its state changes, without its lock and in order with them (client.WithStateHandler). A callback that panics is recovered and logged with its stack: a callback cannot change an outcome. One that calls runtime.Goexit ends only the goroutine it runs on, and another goes on with the next.
 
 Every callback gets the station identity in ConnInfo. Whether it becomes a metric label is the implementation's choice; labelling by station gives one series per station. The callbacks carry the connection (ConnInfo.SessionID) but not the message ID: they are for counts and durations. The facts of one message, keyed by its message ID, are its Decision (WithDecisionObserver) and the CallInfo the interceptors get.
 

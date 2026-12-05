@@ -5,12 +5,15 @@ package obsq
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
@@ -35,21 +38,21 @@ func TestPostDropsAndAnnounces(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	note := func(s string) { mu.Lock(); seen = append(seen, s); mu.Unlock() }
-	q.OnDrop = func(n uint64) { note("dropped") }
+	q.OnDrop = func(n uint64, _ bool) { note("dropped") }
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	if !q.Post("block", 0, func() { close(entered); <-release }) {
 		t.Fatal("first Post refused")
 	}
 	<-entered
-	for i := range MaxItems {
+	for i := range MaxItems - Reserved {
 		if !q.Post("fill", 0, func() {}) {
-			t.Fatalf("Post %d refused below MaxItems", i)
+			t.Fatalf("Post %d refused below MaxItems - Reserved", i)
 		}
 	}
 	start := time.Now()
 	if q.Post("over", 0, func() { note("over") }) {
-		t.Fatal("Post beyond MaxItems accepted")
+		t.Fatal("Post beyond MaxItems - Reserved accepted")
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("Post waited %v", d)
@@ -62,8 +65,8 @@ func TestPostDropsAndAnnounces(t *testing.T) {
 	}
 	close(release)
 	eventually(t, "the queue to drain", q.Idle)
-	if got := q.Delivered(); got != MaxItems+1 {
-		t.Fatalf("Delivered %d, want %d", got, MaxItems+1)
+	if got := q.Delivered(); got != MaxItems-Reserved+1 {
+		t.Fatalf("Delivered %d, want %d", got, MaxItems-Reserved+1)
 	}
 	// A gap is announced before the next observation.
 	q.Post("after", 0, func() { note("after") })
@@ -80,11 +83,17 @@ func TestPostBoundedInBytes(t *testing.T) {
 	entered := make(chan struct{})
 	q.Post("block", 0, func() { close(entered); <-release })
 	<-entered
-	if !q.Post("big", MaxBytes-2*itemSize, func() {}) {
-		t.Fatal("Post within MaxBytes refused")
+	if !q.Post("big", MaxBytes-ReservedBytes-2*itemSize, func() {}) {
+		t.Fatal("Post within MaxBytes - ReservedBytes refused")
 	}
 	if q.Post("over", itemSize, func() {}) {
-		t.Fatal("Post beyond MaxBytes accepted")
+		t.Fatal("Post beyond MaxBytes - ReservedBytes accepted")
+	}
+	if !q.PostAs(Security(), "security", ReservedBytes, func() {}) {
+		t.Fatal("a security fact within MaxBytes refused")
+	}
+	if q.PostAs(Security(), "security", 0, func() {}) {
+		t.Fatal("a security fact beyond MaxBytes accepted")
 	}
 	close(release)
 	eventually(t, "the queue to drain", q.Idle)
@@ -97,7 +106,7 @@ func TestDropWithoutOnDrop(t *testing.T) {
 	entered := make(chan struct{})
 	q.Post("block", 0, func() { close(entered); <-release })
 	<-entered
-	for range MaxItems + 1 {
+	for range MaxItems - Reserved + 1 {
 		q.Post("fill", 0, func() {})
 	}
 	close(release)
@@ -322,7 +331,7 @@ func (*levelHandler) root(t *testing.T, l *slog.Logger) *root {
 func TestSettle(t *testing.T) {
 	q := New()
 	var announced atomic.Int64
-	q.OnDrop = func(uint64) { announced.Add(1) }
+	q.OnDrop = func(uint64, bool) { announced.Add(1) }
 	if n := q.Settle(time.Hour); n != 0 {
 		t.Fatalf("Settle of an idle queue dropped %d", n)
 	}
@@ -385,4 +394,345 @@ func TestBoundBy(t *testing.T) {
 	if d := BoundBy(ended); d != 0 {
 		t.Fatalf("BoundBy of an ended context = %v", d)
 	}
+}
+
+// Security facts have Reserved places that ordinary observations cannot
+// take: with the rest of the queue full, a security fact is still queued
+// and delivered, up to MaxItems; then it is dropped like any other.
+func TestReservedForSecurityFacts(t *testing.T) {
+	q := New()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	for range MaxItems - Reserved {
+		q.Post("fill", 0, func() {})
+	}
+	if q.Post("over", 0, func() {}) {
+		t.Fatal("an ordinary observation took a reserved place")
+	}
+	if q.PostAs(Refusal("10.0.0.1", "identity"), "over", 0, func() {}) {
+		t.Fatal("a refusal report took a reserved place")
+	}
+	// The security lane's consumer blocked as well, so that what is posted
+	// stays queued.
+	securityRelease, securityEntered := make(chan struct{}), make(chan struct{})
+	if !q.PostAs(Security(), "security block", 0, func() { close(securityEntered); <-securityRelease }) {
+		t.Fatal("a security fact refused with the reserved places free")
+	}
+	<-securityEntered
+	var delivered atomic.Int64
+	for i := range Reserved {
+		if !q.PostAs(Security(), "security", 0, func() { delivered.Add(1) }) {
+			t.Fatalf("security fact %d refused with %d reserved places", i, Reserved)
+		}
+	}
+	if q.PostAs(Security(), "security", 0, func() {}) {
+		t.Fatal("a security fact beyond MaxItems accepted")
+	}
+	if q.Dropped() != 3 {
+		t.Fatalf("Dropped %d, want 3", q.Dropped())
+	}
+	close(release)
+	close(securityRelease)
+	eventually(t, "the queue to drain", q.Idle)
+	if delivered.Load() != Reserved {
+		t.Fatalf("%d of %d security facts delivered", delivered.Load(), Reserved)
+	}
+}
+
+// The refusal reports of one source and kind hold at most Share places:
+// past them they are counted, not queued, and announced with their key
+// once none of that key is queued any more. Another key, and other
+// observations, still fit.
+func TestRefusalReportsCoalesced(t *testing.T) {
+	q := New()
+	var mu sync.Mutex
+	var announced []string
+	q.OnCoalesce = func(k Key, n uint64) {
+		mu.Lock()
+		announced = append(announced, fmt.Sprintf("%s/%s/%d", k.Source, k.Kind, n))
+		mu.Unlock()
+	}
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	flood := Refusal("10.0.0.1", "identity")
+	for i := range Share {
+		if !q.PostAs(flood, "refusal", 0, func() {}) {
+			t.Fatalf("refusal report %d refused below Share", i)
+		}
+	}
+	for range 10 {
+		if q.PostAs(flood, "refusal", 0, func() {}) {
+			t.Fatal("a refusal report past Share queued")
+		}
+	}
+	if !q.PostAs(Refusal("10.0.0.2", "identity"), "refusal", 0, func() {}) {
+		t.Fatal("another source's refusal report refused")
+	}
+	if !q.PostAs(Refusal("10.0.0.1", "origin"), "refusal", 0, func() {}) {
+		t.Fatal("the same source's refusal report of another kind refused")
+	}
+	if !q.Post("other", 0, func() {}) {
+		t.Fatal("an ordinary observation refused")
+	}
+	if q.Coalesced() != 10 || q.Dropped() != 0 {
+		t.Fatalf("Coalesced %d, Dropped %d, want 10 and 0", q.Coalesced(), q.Dropped())
+	}
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(announced, ",") != "10.0.0.1/identity/10" {
+		t.Fatalf("announced %v", announced)
+	}
+	// The key's share is free again.
+	if !q.PostAs(flood, "refusal", 0, func() {}) {
+		t.Fatal("refusal report refused after the queue drained")
+	}
+	eventually(t, "the queue to drain", q.Idle)
+}
+
+// Without OnCoalesce the count is kept, and nothing is announced; Settle
+// forgets the shares and the counts to announce.
+func TestCoalesceWithoutOnCoalesceAndSettle(t *testing.T) {
+	q := New()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	k := Refusal("10.0.0.1", "tls")
+	for range Share + 1 {
+		q.PostAs(k, "refusal", 0, func() {})
+	}
+	if q.Settle(0) != Share || q.Coalesced() != 1 {
+		t.Fatalf("Coalesced %d", q.Coalesced())
+	}
+	if !q.PostAs(k, "refusal", 0, func() {}) {
+		t.Fatal("refusal report refused after Settle")
+	}
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+	for range Share + 1 {
+		q.PostAs(k, "refusal", 0, func() {})
+	}
+	eventually(t, "the queue to drain", q.Idle)
+}
+
+// A callback still running is counted as abandoned once, however many
+// calls of Settle find it running.
+func TestSettleCountsACallbackOnce(t *testing.T) {
+	q := New()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	for range 3 {
+		q.Settle(0)
+	}
+	if n := q.Abandoned(); n != 1 {
+		t.Fatalf("Abandoned %d after three Settles, want 1", n)
+	}
+	close(release)
+	eventually(t, "the queue to be idle", q.Idle)
+	entered, release = make(chan struct{}), make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	q.Settle(0)
+	q.Settle(0)
+	if n := q.Abandoned(); n != 2 {
+		t.Fatalf("Abandoned %d after another blocked callback, want 2", n)
+	}
+	close(release)
+	eventually(t, "the queue to be idle", q.Idle)
+}
+
+// ConnectFailed posts in the class it is given, and calls Metrics that
+// Metrics did not wrap directly.
+func TestConnectFailed(t *testing.T) {
+	q := New()
+	m := &recordingMetrics{}
+	wrapped := Metrics(q, m)
+	ConnectFailed(wrapped, Security(), ocpp.ConnInfo{StationID: "A"}, errors.New("refused"))
+	eventually(t, "the report", func() bool { return m.failed.Load() == 1 })
+	direct := &recordingMetrics{}
+	ConnectFailed(direct, Security(), ocpp.ConnInfo{}, errors.New("refused"))
+	if direct.failed.Load() != 1 {
+		t.Fatal("unwrapped Metrics not called")
+	}
+}
+
+type recordingMetrics struct {
+	ocpp.NopMetrics
+	failed atomic.Int64
+}
+
+func (m *recordingMetrics) OnConnectFailed(ocpp.ConnInfo, error) { m.failed.Add(1) }
+
+// A record logged with a context carrying a Class is posted in it.
+func TestLoggerClass(t *testing.T) {
+	q := New()
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	l := Logger(q, slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil)))
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	q.Post("block", 0, func() { close(entered); <-release })
+	<-entered
+	for range MaxItems - Reserved {
+		q.Post("fill", 0, func() {})
+	}
+	l.Info("ordinary")
+	l.Log(WithClass(context.Background(), Security()), slog.LevelWarn, "security fact")
+	close(release)
+	eventually(t, "the queue to drain", q.Idle)
+	mu.Lock()
+	defer mu.Unlock()
+	if out := buf.String(); strings.Contains(out, "ordinary") || !strings.Contains(out, "security fact") {
+		t.Fatalf("log: %s", out)
+	}
+}
+
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// OBS-R03: with the ordinary consumer blocked and a flood of ordinary
+// observations filling their part of the queue, security facts are still
+// admitted and delivered, on a goroutine of their own. Their losses, when
+// more of them wait than the queue holds, are counted apart, announced as
+// security facts, and counted by Settle as well.
+func TestSecurityFactsBesideBlockedOrdinaryConsumer(t *testing.T) {
+	q := New()
+	var mu sync.Mutex
+	var drops []bool
+	q.OnDrop = func(_ uint64, security bool) { mu.Lock(); drops = append(drops, security); mu.Unlock() }
+	ordinary, releaseOrdinary := make(chan struct{}), make(chan struct{})
+	q.Post("ordinary", 0, func() { close(ordinary); <-releaseOrdinary })
+	<-ordinary
+	for range 2 * MaxItems {
+		q.Post("ordinary", 0, func() {})
+	}
+	if q.Dropped() == 0 || q.SecurityDropped() != 0 {
+		t.Fatalf("after the flood: Dropped %d, SecurityDropped %d; want some and 0", q.Dropped(), q.SecurityDropped())
+	}
+	var delivered atomic.Int64
+	for i := range Reserved {
+		if !q.PostAs(Security(), "security", 0, func() { delivered.Add(1) }) {
+			t.Fatalf("security fact %d not admitted while the ordinary consumer is blocked", i)
+		}
+	}
+	eventually(t, "the security facts to be delivered while the ordinary consumer is blocked", func() bool {
+		return delivered.Load() == Reserved
+	})
+
+	// The security consumer blocked too: past the reserved places the
+	// security facts are dropped, and counted apart.
+	security, releaseSecurity := make(chan struct{}), make(chan struct{})
+	q.PostAs(Security(), "security", 0, func() { close(security); <-releaseSecurity })
+	<-security
+	for range Reserved + 1 {
+		q.PostAs(Security(), "security", 0, func() {})
+	}
+	if n := q.SecurityDropped(); n != 1 {
+		t.Fatalf("SecurityDropped %d, want 1", n)
+	}
+	close(releaseSecurity)
+	eventually(t, "the security lane to deliver what it holds", func() bool { return q.Delivered() == 2*Reserved+1 })
+	mu.Lock()
+	if len(drops) != 1 || !drops[0] {
+		t.Fatalf("drop announcements %v, want one of security facts", drops)
+	}
+	mu.Unlock()
+
+	// Settle drops what both lanes hold, counting the security facts apart,
+	// and each blocked callback as abandoned.
+	security, releaseSecurity = make(chan struct{}), make(chan struct{})
+	q.PostAs(Security(), "security", 0, func() { close(security); <-releaseSecurity })
+	<-security
+	q.PostAs(Security(), "security", 0, func() {})
+	if n := q.Settle(0); n != MaxItems-Reserved+1 {
+		t.Fatalf("Settle dropped %d, want %d", n, MaxItems-Reserved+1)
+	}
+	if q.SecurityDropped() != 2 || q.Abandoned() != 2 {
+		t.Fatalf("after Settle: SecurityDropped %d, Abandoned %d; want 2 and 2", q.SecurityDropped(), q.Abandoned())
+	}
+	close(releaseSecurity)
+	close(releaseOrdinary)
+	eventually(t, "the queue to be idle", q.Idle)
+}
+
+// OBS-R03: the security lane keeps admission order. Security facts posted
+// by several goroutines, between ordinary observations whose consumer is
+// blocked, are delivered in the order they were admitted, also across a
+// callback that panics and one that calls runtime.Goexit.
+func TestSecurityFactsInAdmissionOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New()
+		q.OnPanic = func(string, any, []byte) {}
+		ordinary, releaseOrdinary := make(chan struct{}), make(chan struct{})
+		q.Post("ordinary", 0, func() { close(ordinary); <-releaseOrdinary })
+		<-ordinary
+		security, releaseSecurity := make(chan struct{}), make(chan struct{})
+		q.PostAs(Security(), "first", 0, func() { close(security); <-releaseSecurity })
+		<-security
+
+		const posters, each = 4, 50
+		var mu sync.Mutex // admission: one PostAs at a time, numbered
+		admitted := 0
+		var got []int
+		var gotMu sync.Mutex
+		deliver := func(n int) { gotMu.Lock(); got = append(got, n); gotMu.Unlock() }
+		var wg sync.WaitGroup
+		for range posters {
+			wg.Go(func() {
+				for range each {
+					mu.Lock()
+					n := admitted
+					fn := func() { deliver(n) }
+					switch n {
+					case 10:
+						fn = func() { deliver(n); panic("observer") }
+					case 20:
+						fn = func() { deliver(n); runtime.Goexit() }
+					}
+					if q.PostAs(Security(), "security", 0, fn) {
+						admitted++
+					} else {
+						t.Errorf("security fact %d not admitted", n)
+					}
+					mu.Unlock()
+					q.Post("ordinary", 0, func() {})
+				}
+			})
+		}
+		wg.Wait()
+		close(releaseSecurity)
+		synctest.Wait()
+		gotMu.Lock()
+		if len(got) != posters*each {
+			t.Errorf("%d security facts delivered, want %d", len(got), posters*each)
+		}
+		for i, n := range got {
+			if n != i {
+				t.Errorf("security fact %d delivered as number %d: %v", n, i, got)
+				break
+			}
+		}
+		gotMu.Unlock()
+		close(releaseOrdinary)
+		synctest.Wait()
+		if !q.Idle() {
+			t.Fatal("queue not idle")
+		}
+	})
 }

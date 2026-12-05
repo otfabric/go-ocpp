@@ -19,8 +19,8 @@ var ErrNotAuthorized = errors.New("ocpp: not authorized")
 // a pending decision: the connection of an incoming CALL or SEND ended
 // while its MessageAuthorizer ran (refused at once, and so is an allow
 // returned later), or, on the server, the station's HTTP request ended or
-// Shutdown began while the Authenticator ran and it then allowed. The
-// operation is refused. Decision.Err wraps it; see MessageAuthorizer.
+// Shutdown or Close began while the Authenticator ran (refused at once,
+// with HTTP 503; its decision is ignored). The operation is refused. Decision.Err wraps it; see MessageAuthorizer.
 var ErrDecisionEnded = errors.New("ocpp: decision returned after the connection ended")
 
 // MessageRequest is what a MessageAuthorizer decides on: one CALL or SEND,
@@ -139,12 +139,15 @@ const (
 	// DecisionFailed: it panicked or called runtime.Goexit; refused.
 	DecisionFailed
 	// DecisionEnded: it allowed after the event that ends a pending
-	// decision (ErrDecisionEnded); refused.
+	// decision, or had not returned by then (ErrDecisionEnded); refused.
+	// For the server's Authenticator the events are the end of the
+	// station's request and the start of Shutdown or Close.
 	DecisionEnded
 	// DecisionTimedOut: a MessageAuthorizer deciding an incoming CALL or
 	// SEND did not return within the response timeout, or no capacity was
-	// free to ask it (ErrBusy); refused without waiting for it. Err wraps
-	// ErrTimeout and context.DeadlineExceeded, or ErrBusy.
+	// free to ask it (ErrBusy); or the server's Authenticator did not
+	// return within the handshake timeout. Refused without waiting for it.
+	// Err wraps ErrTimeout and context.DeadlineExceeded, or ErrBusy.
 	DecisionTimedOut
 )
 
@@ -200,10 +203,12 @@ type Decision struct {
 // DecisionObserver receives every decision of the decision points of a
 // client or server (WithDecisionObserver), allowed ones included. It is
 // called after the decision, on the goroutine of the client or server that
-// delivers the observations from a bounded queue, like Metrics: never on
-// the goroutine that decided, which does not wait for it. What does not
-// fit the queue is dropped and counted (the client's and server's Stats),
-// and the next delivery logs how many.
+// delivers the security facts from a bounded queue, in order, one at a
+// time: never on the goroutine that decided, which does not wait for it,
+// and not behind the ordinary observations, so a Metrics callback or frame
+// observer that blocks does not hold it up. What does not fit the queue is
+// dropped and counted (the client's and server's Stats,
+// SecurityObservationsDropped), and the next delivery logs how many.
 //
 // It cannot change an outcome: the decision is taken before it is called,
 // and one that panics is recovered and logged. The Decision is the

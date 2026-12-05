@@ -57,6 +57,9 @@ type Client struct {
 	// after and decisions bound the AfterResponse functions and the
 	// decisions of the message authorizer on incoming messages.
 
+	// The counts of Stats (Stats documents each); stateDropped and
+	// stateAbandoned are guarded by mu.
+
 	// redial is the back-off a redial loop finishes with after
 	// SetReconnect(nil); nil until then.
 
@@ -72,8 +75,8 @@ type Client struct {
 	// runs, a change the state handler makes included, is only appended,
 	// and the running delivery reports it after what precedes it.
 
-	// quiet is closed when the last recorded event has been reported and
-	// nobody holds the token; nil while nothing is pending.
+	// inReport is set while the holder of the token reports an event:
+	// application code runs (Close counts it, stateAbandoned).
 
 	// reporting is set while a Connect reports Connecting before it dials:
 	// a Connect that finds it fails at once with ErrBusy instead of
@@ -109,7 +112,7 @@ func (c *Client) Close() error
 
 Close closes the connection and stops reconnecting. Pending calls fail with ocpp.ErrClosed, and so does every Connect, Call and Send after it.
 
-Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer and pinger have returned (within the bound of the closing handshake), and the supervisor that redials, unless it is dialing: a dial runs the application's transport and TLS callbacks, and is not waited for. It does not wait for application code: a handler that is running, and so the dispatcher that runs it (Close may be called from a handler), functions registered with ocpp.AfterResponse, the state handler. The observations (metrics callbacks, the frame and decision observers, log records) queued before it returns are delivered before it returns, within 500 ms: what is still queued then is dropped and counted (Stats().ObservationsDropped), and a callback still running is not waited for (Stats().ObservationsAbandoned). Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything has returned. Close reports Closed to the state handler from a goroutine of the library, after the changes before it, and does not wait for it.
+Close is safe to call more than once and from multiple goroutines. The call that closes returns once the connection is closed and its reader, writer and pinger have returned (within the bound of the closing handshake), and the supervisor that redials, unless it is dialing: a dial runs the application's transport and TLS callbacks, and is not waited for. It does not wait for application code: a handler that is running, and so the dispatcher that runs it (Close may be called from a handler), counted (Stats.HandlersAbandoned); functions registered with ocpp.AfterResponse; the state handler, counted (Stats.StateHandlersAbandoned). The observations (metrics callbacks, the frame and decision observers, log records) queued before it returns are delivered before it returns, within 500 ms: what is still queued then is dropped and counted (Stats().ObservationsDropped), and a callback still running is not waited for (Stats().ObservationsAbandoned). Every other call, during or after that one, returns nil at once and does nothing. Done is closed once everything has returned. Close reports Closed to the state handler from a goroutine of the library, after the changes before it, and does not wait for it.
 
 #### func (Client) Connect
 
@@ -125,7 +128,7 @@ Connect opens the connection and returns once it is open, or with an error wrapp
 func (c *Client) Done() <-chan struct{}
 ```
 
-Done returns a channel that is closed when the client has ended: Close or Shutdown has closed it, and the connection's reader, writer, pinger and dispatcher have returned, the dispatcher with the handler it runs, and the supervisor that redials, with the dial it runs. It is closed when the call of Close that closes returns, or later, by the last of those to return: no goroutine of the library waits for them. Functions registered with ocpp.AfterResponse are not waited for, and neither is a state handler, a connection metric or another observation (WithStateHandler, WithMetrics). A lost connection does not close it: the client can connect again, by itself with WithReconnect; State and Err say how it stands.
+Done returns a channel that is closed when the client has ended: Close or Shutdown has closed it, and the connection's reader, writer, pinger and dispatcher have returned, the dispatcher with the handler it runs, and the supervisor that redials, with the dial it runs. It is closed when the call of Close that closes returns, or later, by the last of those to return: no goroutine of the library waits for them. Functions registered with ocpp.AfterResponse are not waited for, and neither is a state handler, a connection metric or another observation (WithStateHandler, WithMetrics). A lost connection does not close it: the client can connect again, by itself with WithReconnect, as soon as the connection's reader, writer and pinger have returned, whether or not a handler still runs on its dispatcher (Stats.HandlersAbandoned); State and Err say how it stands.
 
 #### func (Client) Err
 
@@ -173,7 +176,7 @@ SetReconnect changes the reconnection back-off from the next attempt on: for a C
 func (c *Client) Shutdown(ctx context.Context) error
 ```
 
-Shutdown stops new calls (they fail with ocpp.ErrClosed) and the dispatch of CALLs from the CSMS that have not started, waits until what is in flight is done (the calls already made have their answers, the handlers that have started have answered, and every queued frame, SENDs and answers included, is written) or until ctx ends, and then closes like Close, delivering the observations within what remains of ctx and at most 500 ms. It returns ctx.Err() when ctx ended first; the client is closed either way. Called from a handler, it waits for that handler and so until ctx ends: close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
+Shutdown stops new calls (they fail with ocpp.ErrClosed) and the dispatch of CALLs from the CSMS that have not started, waits until what is in flight is done (the calls already made have their answers, the handlers that have started have answered, and every queued frame, SENDs and answers included, is written), until ctx ends, or until the response timeout passes (WithResponseTimeout: an answer would come too late after it; the wait is never unbounded), and then closes like Close, delivering the observations within what remains of ctx and at most 500 ms. It returns ctx.Err() when ctx ended first, and context.DeadlineExceeded when the response timeout passed; the client is closed either way, and a handler still running then is counted (Stats.HandlersAbandoned). Called from a handler, it waits for that handler, and so until ctx ends or the response timeout passes: close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
 
 #### func (Client) State
 
@@ -314,7 +317,7 @@ WithHeader adds a header to the WebSocket handshake request, for a CSMS or a pro
 func WithIncomingRateLimit(perSecond float64, burst int) Option
 ```
 
-WithIncomingRateLimit dispatches at most perSecond of the CSMS's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue (16 messages) is full, reading from the connection waits too, and with it the pongs (see WithPingInterval). While a CALL of the client awaits its answer, reading goes on, so that the answer is received, and the messages read are queued beyond that, up to 256 messages or 16 times the message size limit; a CSMS that sends more than that while its answer is awaited has the connection closed with status 1008 (policy violation). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
+WithIncomingRateLimit dispatches at most perSecond of the CSMS's incoming CALLs and SENDs a second, in bursts of up to burst. Messages over the rate wait: none is refused, since OCPP has no error for "too many"; once the bounded incoming queue (16 messages) is full, reading from the connection waits too, and with it the pongs (see WithPingInterval). While a CALL of the client awaits its answer, reading goes on, so that the answer is received, and the messages read are queued beyond that, up to 256 messages or 16 times the message size limit. Past that, while the answer is awaited, a SEND of the CSMS is dropped, logged at Warn and counted (Stats.SendsDropped), and a CALL closes the connection with status 1008 (policy violation). Zero (the default) sets no limit. perSecond must be a finite number and not negative, or New returns ErrInvalidOption; a rate may be as low as one message in many hours.
 
 #### func WithInsecureTransport
 
@@ -412,11 +415,11 @@ WithResponseTimeout sets how long a CALL waits for its response.
 func WithStateHandler(f func(state ocpp.State, err error)) Option
 ```
 
-WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is told of a change after the change is made and the client's lock is released, in the order of the changes, one call at a time. The goroutine that made the change calls it (the one that calls Connect or Close) unless a call is already running, whose goroutine then calls it next; the changes of the client's supervisor (a lost connection, a redial) are reported from a goroutine of the library. Connect reports Connecting before it dials. Metrics.OnConnect and OnDisconnect, and the "connected" log line, are reported the same way, in order with the state changes. Close reports Closed from a goroutine of the library and does not wait for it.
+WithStateHandler sets a function called on every state change, with the error that caused it, if any. It is told of a change after the change is made and the client's lock is released, in the order of the changes, one call at a time. The goroutine that made the change calls it (the one that calls Connect or Close) unless a call is already running, whose goroutine then calls it next; the changes of the client's supervisor (a lost connection, a redial) are reported from a goroutine of the library. Connect reports Connecting before it dials. Metrics.OnConnect and OnDisconnect, and the "connected" log line, are reported the same way, in order with the state changes. Close reports Closed from a goroutine of the library and does not wait for it; a call still running then is counted (Stats.StateHandlersAbandoned).
 
 State and Err are the client's current values, which may be later than the change being reported: the arguments are that change. The handler may call the client: Call and Send (ocpp.ErrNotConnected unless connected), SetReconnect, Connect and Close. A Connect from it while a Connect reports Connecting fails at once with an error wrapping ocpp.ErrBusy, since that Connect dials only once the handler returns. Close does not wait for a call running on another goroutine, and neither does Done.
 
-While the handler does not return, the changes not yet reported wait. At most 16 wait: beyond that, Connect fails at once with an error wrapping ocpp.ErrBusy, and the supervisor reports a lost connection, and redials, only once they are reported. One that panics is recovered and logged with its stack. One that calls runtime.Goexit ends only the goroutine it runs on: the next changes are reported from a goroutine of the library, and a Connect whose goroutine it ended while reporting Connecting is reported as failed, with an error wrapping ocpp.ErrConnectFailed and ocpp.ErrHandlerPanic.
+While the handler does not return, the changes not yet reported wait. At most 16 wait: beyond that, Connect fails at once with an error wrapping ocpp.ErrBusy, and a change the supervisor or Close makes drops the oldest waiting, logged at Warn and counted (Stats.StateChangesDropped): the supervisor records a lost connection, and redials, whatever the handler does. One that panics is recovered and logged with its stack. One that calls runtime.Goexit ends only the goroutine it runs on: the next changes are reported from a goroutine of the library, and a Connect whose goroutine it ended while reporting Connecting is reported as failed, with an error wrapping ocpp.ErrConnectFailed and ocpp.ErrHandlerPanic.
 
 #### func WithTLS
 
@@ -470,6 +473,23 @@ DefaultReconnect returns reconnection settings for when the CSMS has not configu
 
 ```go
 type Stats struct {
+	// HandlersAbandoned counts the connections that ended while
+	// application code ran on their dispatcher (a handler, the handler
+	// interceptor, a SEND handler): neither Close, Shutdown past its bound,
+	// nor the reconnection after a lost connection waits for it. Done
+	// stays open until it returns.
+	HandlersAbandoned uint64
+	// StateHandlersAbandoned counts the calls of the state handler, or of
+	// Metrics.OnConnect or OnDisconnect, that were running when Close or
+	// Shutdown closed the client: Closed is reported after them, and
+	// nothing waits for them.
+	StateHandlersAbandoned uint64
+	// StateChangesDropped counts the state changes (and the
+	// Metrics.OnConnect and OnDisconnect calls reported in order with them)
+	// that were never reported because 16 were waiting for a state handler
+	// or connection metric that had not returned: the oldest is dropped
+	// for the newest, and each drop is logged at Warn.
+	StateChangesDropped uint64
 	// ObservationsDropped counts the observations (Metrics callbacks but
 	// OnConnect and OnDisconnect, frame observer and decision observer
 	// calls, log records) dropped because the bounded queue that delivers
@@ -480,27 +500,48 @@ type Stats struct {
 	// Close or Shutdown stopped waiting for the delivery (OBSERVABILITY.md,
 	// After Close).
 	ObservationsDropped uint64
+	// SecurityObservationsDropped counts the security facts among them
+	// (decision observations, authentication results, the log records of
+	// refused messages): they have a lane of the queue, and 32 places of
+	// it, of their own, so they are lost only when more of them wait than
+	// the queue holds.
+	SecurityObservationsDropped uint64
 	// ObservationsAbandoned counts the observation callbacks (or log
 	// handler calls) that were still running when Close or Shutdown stopped
-	// waiting for the delivery: they run on, on the delivering goroutine,
-	// and nothing queued before is delivered after them.
+	// waiting for the delivery, each callback once: they run on, on the
+	// delivering goroutine, and nothing queued before is delivered after
+	// them.
 	ObservationsAbandoned uint64
 	// AfterResponseRunning is the number of functions registered with
-	// ocpp.AfterResponse that run (WithMaxAfterResponse), and
+	// ocpp.AfterResponse that run (WithMaxAfterResponse),
+	// AfterResponseStarted how many have been registered in all, and
 	// AfterResponseRefused how many registrations were refused because the
-	// budget was taken.
+	// budget was taken. Nothing waits for these functions: those that run
+	// when Close returns run on.
 	AfterResponseRunning int
+	AfterResponseStarted uint64
 	AfterResponseRefused uint64
 	// DecisionsRunning is the number of decisions of the message authorizer
 	// about incoming messages that run, abandoned ones included (at most
 	// 16); DecisionsRefused counts the incoming messages refused because
-	// none was free, and DecisionsTimedOut those refused because the
+	// none was free, DecisionsTimedOut those refused because the
 	// authorizer did not decide within the response timeout
-	// (ocpp.DecisionTimedOut).
-	DecisionsRunning  int
-	DecisionsRefused  uint64
-	DecisionsTimedOut uint64
+	// (ocpp.DecisionTimedOut), and DecisionsAbandoned those refused because
+	// their connection ended while the authorizer had not decided
+	// (ocpp.DecisionEnded). The decisions of the last two run on, holding
+	// their place, until they return.
+	DecisionsRunning   int
+	DecisionsRefused   uint64
+	DecisionsTimedOut  uint64
+	DecisionsAbandoned uint64
+	// SendsDropped counts the incoming SENDs (OCPP 2.1) dropped because the
+	// CSMS sent more than the incoming queue holds while a CALL of the
+	// client awaited its answer; each is logged at Warn with its action
+	// and message ID.
+	SendsDropped uint64
 }
 ```
 
 Stats are the client's own counts of what it bounds and drops (Client.Stats). They are kept by the library and do not depend on any callback of the application, so they stay accurate while an observation callback blocks.
+
+Each count of application code that runs (the Running fields) has a cumulative total next to it that keeps what the client stopped waiting for after that code has returned (the Abandoned fields, DecisionsTimedOut), or, for AfterResponse functions, which nothing waits for, how many started.

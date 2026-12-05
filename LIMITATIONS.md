@@ -50,11 +50,12 @@ application can bound it itself.
   still closing or whose application code still runs (`Stats().Lingering`).
   A connection refused after the WebSocket upgrade because it offered no
   supported subprotocol is not counted: a peer that does not answer the
-  close frame holds it for at most the closing-handshake bound (10 s), so
-  the number of open connections can exceed `WithMaxStations` by what
-  arrives in that time. These connections are also not waited for by
-  `Shutdown`. Rate-limit connection attempts in front of the
-  server (a reverse proxy, or a listener wrapper) when that matters.
+  close frame holds it for at most `WithHandshakeTimeout` (and the
+  closing-handshake bound, 10 s), so the number of open connections can
+  exceed `WithMaxStations` by what arrives in that time. `Shutdown` and
+  `Close` end these connections at once. Rate-limit connection attempts in
+  front of the server (a reverse proxy, or a listener wrapper) when that
+  matters.
 - **No length bound on an OCPP 1.6 identity.** For 2.x the server refuses an
   identity that is not an identifierString of at most 48 characters (Part 4
   §3.1.1). For 1.6 it applies no bound of its own: the request line is
@@ -99,20 +100,23 @@ application can bound it itself.
   is read only while the connection is read, and reading waits while 16
   incoming CALLs and SENDs are queued behind a slow handler or
   `WithIncomingRateLimit`, unless a CALL of this end awaits its response
-  (then reading goes on, and a peer that sends more than 256 messages, or
-  16 times the message size limit, meanwhile is closed with 1008). Pings sent in that time are not counted as
+  (then reading goes on: past 256 messages more, or 16 times the message
+  size limit, a SEND is dropped and counted, `Stats().SendsDropped`, and a
+  CALL closes the connection with 1008). Pings sent in that time are not counted as
   lost, so a connection that goes half open then is noticed only when
   reading goes on, or by `WithWriteTimeout` when something is written. The
   peer's own pings are not answered in that time either, and a peer that
   pings may close the connection from its side.
 
-- **The client's closing handshake is bounded only with an `*http.Transport`.**
-  The client closes a connection whose closing handshake does not end within
-  10 s through the connection its HTTP client dialed. With `WithHTTPClient`
-  and a transport that is not an `*http.Transport` (or one that dials with
-  the deprecated `Dial` or `DialTLS` functions), the library has no handle on
-  that connection, and a CSMS that stops in the middle of the closing
-  handshake can hold `Close`.
+- **The client's closing handshake ends at the body of the 101 response
+  with a transport of the application.** The client closes a connection
+  whose closing handshake does not end within 10 s through the connection
+  its HTTP client dialed. With `WithHTTPClient` and a transport that is not
+  an `*http.Transport` (or one that dials with the deprecated `Dial` or
+  `DialTLS` functions), the library has no handle on that connection: it
+  closes the body of the 101 response instead, which ends it only when the
+  transport closes the connection with the body (as the transports of
+  `net/http` do). `Close` returns at the bound either way.
 
 ## Decision points
 
@@ -135,12 +139,16 @@ not decide, and what they leave to the application:
 - **A grant is not withdrawn by the library.** Neither the `Authenticator`
   nor the message authorizer is asked again during a connection; the
   application ends a session to end its admission.
-- **An `Authenticator` that ignores its context holds its request.** Its
-  context ends at `WithHandshakeTimeout`, but Go cannot stop it: its
-  request's goroutine and its place in the `WithMaxStations` budget, and in
-  its source's share of it, stay taken until it returns; while the places
-  are taken new stations, or new stations of that source, are refused with
-  HTTP 503.
+- **An `Authenticator` that ignores its context holds its place.** Its
+  context ends at `WithHandshakeTimeout`, `Shutdown`, `Close` or the end of
+  the station's request, and the station is refused then with HTTP 503,
+  but Go cannot stop the call: its goroutine and its place in the
+  `WithMaxStations` budget, and in its source's share of it, stay taken
+  until it returns (`Stats().AuthenticationsRunning`; each such call is
+  counted in `Stats().AuthenticationsAbandoned`); while the places are
+  taken new stations, or new stations of that source, are refused with
+  HTTP 503. It must not use the `ConnectRequest`'s `Request` after its
+  context ends: the request has been answered.
 - **Behind a reverse proxy, a source is the proxy.** The share of one
   source (an IPv4 address, or an IPv6 /64) in the requests waiting for the
   `Authenticator`, and in the TLS handshakes, is counted by the network
@@ -168,13 +176,15 @@ not decide, and what they leave to the application:
   message authorizer is asked about each first, with a context the end
   does not cancel; an authorizer that wants to refuse them after the end
   checks the peer (`Done`, `Err`).
-- **A client state handler that blocks holds the goroutine that reports.**
-  It holds no lock of the client, but the changes after it wait (at most
-  16; then `Connect` fails with `ErrBusy`, and a lost connection is reported
-  and redialled once they are reported). When it runs on the goroutine of
-  `Connect`, that `Connect` returns once it does; `Close` reports `Closed`
-  from a goroutine of the library, and neither `Close` nor `Done` waits for
-  it; nothing counts it beyond that backlog.
+- **A client state handler that blocks loses the oldest changes.** It
+  holds no lock of the client, and the supervisor does not wait for it: a
+  lost connection is recorded and redialled while it runs. The changes
+  after it wait; past 16 the oldest is dropped, logged at Warn and counted
+  (`Stats().StateChangesDropped`), and `Connect` fails with `ErrBusy`.
+  When it runs on the goroutine of `Connect`, that `Connect` returns once
+  it does; `Close` reports `Closed` from a goroutine of the library, and
+  neither `Close` nor `Done` waits for it: a state handler still running
+  then is counted (`Stats().StateHandlersAbandoned`).
 - **Observations are dropped when their delivery falls behind.** Metrics,
   frame and decision observers and log records are delivered from one
   bounded queue per client or server (1024 entries, 4 MiB); a callback or
@@ -183,7 +193,13 @@ not decide, and what they leave to the application:
   before the next delivery, but the facts themselves are gone. So is what
   is still queued when the client's `Close` or the server's `Shutdown`
   reaches its bound (500 ms), or when the server's `Close` returns:
-  counted, not announced.
+  counted, not announced. Security facts are delivered apart, and the
+  last 32 places are kept for them, but they can still be lost to each
+  other (counted in `Stats().SecurityObservationsDropped`); the reports of refusals made
+  before the `Authenticator` are counted, not delivered, past an eighth of
+  the queue per source and reason (`Stats().ObservationsCoalesced`).
+  [OBSERVABILITY.md](OBSERVABILITY.md#what-can-be-lost) lists the
+  classes.
 - **A message over `WithMaxMessageSize` is not a typed fact.** The
   WebSocket library closes the connection with 1009 and returns an error
   of no exported type; the connection's end is reported

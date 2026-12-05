@@ -29,7 +29,7 @@ func TestShutdownBoundsTheSessionHandlerWait(t *testing.T) {
 				srv.enter() // as ServeHTTP does
 				go func() {
 					srv.leaveFor(sess)
-					srv.disconnected(sess, nil)
+					srv.disconnected(srv.log, sess, nil)
 				}()
 				synctest.Wait()
 				start := time.Now()

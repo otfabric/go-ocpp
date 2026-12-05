@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,38 +18,44 @@ import (
 )
 
 // While a CALL awaits its response the reader keeps what it reads beyond
-// the incoming queue, but not without bound: a peer that sends more than
-// the overflow allows has its connection closed with 1008, and the CALL
-// fails at once instead of at its timeout.
-func TestIncomingOverflowWhileAwaitingClosesConnection(t *testing.T) {
-	entered := make(chan struct{})
-	callErr := make(chan error, 1)
-	d := ocpp.DispatcherFunc(func(ctx context.Context, p ocpp.Peer, action string, _ json.RawMessage) (json.RawMessage, error) {
-		if action != "BootNotification" {
-			return json.RawMessage(`{}`), nil
-		}
-		close(entered)
-		callErr <- p.Call(ctx, "GetVariables", nil, nil)
-		return json.RawMessage(`{}`), nil
-	})
-	e, r := rawPeer(t, ocpp.V21, d, func(c *Config) { c.ResponseTimeout = time.Minute })
-	writeRaw(t, r, `[2,"b1","BootNotification",{}]`)
-	<-entered
-	_ = readFrame(t, r, ocpp.V21) // the handler's CALL, not answered
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for i := range incomingQueue + maxOverflow + 8 {
-			if r.conn.WriteMessage(ctx, fmt.Appendf(nil, `[6,"s%d","NotifyPeriodicEventStream",{}]`, i)) != nil {
-				return
-			}
-		}
-	}()
-	overflowEnds(t, e, callErr)
+// the incoming queue, but not without bound. Past it, a CALL closes the
+// connection with 1008 (the peer has more CALLs waiting for an answer than
+// OCPP lets it have), and the awaited CALL fails at once instead of at its
+// timeout; a SEND, which a peer may send at any time, is dropped and
+// counted, and the connection goes on: the awaited response is still read.
+func TestIncomingOverflowWhileAwaiting(t *testing.T) {
+	for _, kind := range []string{"CALL", "SEND"} {
+		t.Run(kind, func(t *testing.T) {
+			overflow(t, kind, 0, func(i int) string {
+				if kind == "CALL" {
+					return fmt.Sprintf(`[2,"c%d","Heartbeat",{}]`, i)
+				}
+				return fmt.Sprintf(`[6,"s%d","NotifyPeriodicEventStream",{}]`, i)
+			}, incomingQueue+maxOverflow+8)
+		})
+	}
 }
 
 // The overflow is bounded in bytes too: 16 times the frame size limit.
 func TestIncomingOverflowBoundedInBytes(t *testing.T) {
+	const limit = 1 << 10
+	pad := strings.Repeat("x", limit-100)
+	for _, kind := range []string{"CALL", "SEND"} {
+		t.Run(kind, func(t *testing.T) {
+			overflow(t, kind, limit, func(i int) string {
+				if kind == "CALL" {
+					return fmt.Sprintf(`[2,"c%d","Heartbeat",{"p":"%s"}]`, i, pad)
+				}
+				return fmt.Sprintf(`[6,"s%d","NotifyPeriodicEventStream",{"p":"%s"}]`, i, pad)
+			}, incomingQueue+maxOverflowFrames+8)
+		})
+	}
+}
+
+// overflow has the peer send n frames (frame(i)) while a handler's CALL
+// awaits its response, and checks the outcome for kind.
+func overflow(t *testing.T, kind string, limit int, frame func(int) string, n int) {
+	t.Helper()
 	entered := make(chan struct{})
 	callErr := make(chan error, 1)
 	d := ocpp.DispatcherFunc(func(ctx context.Context, p ocpp.Peer, action string, _ json.RawMessage) (json.RawMessage, error) {
@@ -59,25 +66,49 @@ func TestIncomingOverflowBoundedInBytes(t *testing.T) {
 		callErr <- p.Call(ctx, "GetVariables", nil, nil)
 		return json.RawMessage(`{}`), nil
 	})
-	const limit = 1 << 10
-	e, r := rawPeer(t, ocpp.V21, d, func(c *Config) { c.ResponseTimeout = time.Minute; c.Limits.MaxFrameSize = limit })
+	var dropped atomic.Uint64
+	e, r := rawPeer(t, ocpp.V21, d, func(c *Config) {
+		c.ResponseTimeout = time.Minute
+		c.SendsDropped = &dropped
+		if limit > 0 {
+			c.Limits.MaxFrameSize = limit
+		}
+	})
 	writeRaw(t, r, `[2,"b1","BootNotification",{}]`)
 	<-entered
-	_ = readFrame(t, r, ocpp.V21)
-	pad := make([]byte, limit-100)
-	for i := range pad {
-		pad[i] = 'x'
-	}
+	call := readFrame(t, r, ocpp.V21) // the handler's CALL, not answered yet
+	written := make(chan struct{})
 	go func() {
+		defer close(written)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		for i := range incomingQueue + maxOverflowFrames + 8 {
-			if r.conn.WriteMessage(ctx, fmt.Appendf(nil, `[6,"s%d","NotifyPeriodicEventStream",{"p":"%s"}]`, i, pad)) != nil {
+		for i := range n {
+			if r.conn.WriteMessage(ctx, []byte(frame(i))) != nil {
 				return
 			}
 		}
 	}()
-	overflowEnds(t, e, callErr)
+	if kind == "CALL" {
+		overflowEnds(t, e, callErr)
+		return
+	}
+	<-written
+	eventually(t, "every SEND to be queued or dropped", func() bool { return uint64(e.queued())+dropped.Load() == uint64(n) })
+	if dropped.Load() == 0 {
+		t.Fatal("no SEND dropped past the overflow")
+	}
+	writeRaw(t, r, fmt.Sprintf(`[3,%q,{}]`, call.ID))
+	select {
+	case err := <-callErr:
+		if err != nil {
+			t.Fatalf("the handler's Call: %v, want the response read past the dropped SENDs", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler's Call did not return")
+	}
+	if err := e.Err(); err != nil {
+		t.Fatalf("the connection ended: %v", err)
+	}
 }
 
 // overflowEnds waits until the handler's Call fails at once, long before its

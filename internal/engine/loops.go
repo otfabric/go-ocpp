@@ -63,9 +63,16 @@ func (e *Endpoint) readLoop() {
 // it keeps the frame, beyond the incoming queue, so that it goes on reading
 // and reads the response (a response that arrived is never reported as a
 // timeout). It keeps at most maxOverflow frames more, of at most
-// maxOverflowFrames times the size limit together; a peer past that sends
-// more than OCPP lets it (one CALL outstanding; SENDs while its own handler
-// is busy) and the connection is closed with 1008.
+// maxOverflowFrames times the size limit together. Past that:
+//   - a CALL closes the connection with 1008: the peer has more CALLs
+//     waiting for an answer than OCPP lets it have (one outstanding;
+//     OCPP-J 1.6 §4.1.1, 2.x Part 4 §4.1.1);
+//   - a SEND is dropped and counted (Config.SendsDropped), and logged at
+//     Warn with its action and message ID: a peer may send SENDs at any
+//     time, also while a CALL is outstanding (2.1 Part 4 §4.1.1, §4.2.4),
+//     so a stream of them that the dispatcher does not keep up with is
+//     not a protocol error. SENDs are never answered, so the peer is not
+//     told; the count and the log line are the gap the application sees.
 //
 // Otherwise, when the queue is full, the reader waits here for room, or for
 // a CALL that awaits its response, and reads nothing meanwhile: no pong
@@ -91,6 +98,15 @@ func (e *Endpoint) enqueue(f ocppj.Frame) bool {
 			return true
 		}
 		e.inMu.Unlock()
+		if awaiting && f.Type == ocppj.Send {
+			e.handling.Add(-1)
+			if c := e.cfg.SendsDropped; c != nil {
+				c.Add(1)
+			}
+			e.log.Warn("SEND dropped: the incoming queue is full while a response is awaited", "action", f.Action, "message_id", f.ID,
+				"queued", n)
+			return true
+		}
 		if awaiting {
 			err := fmt.Errorf("%w: %d messages wait for the dispatcher while a response is awaited", ocpp.ErrProtocol, n)
 			e.cfg.Metrics.OnProtocolError(e.cfg.Info, err)
@@ -359,6 +375,7 @@ func (e *Endpoint) dispatch(ctx context.Context, f ocppj.Frame, counted bool) {
 	}
 	defer func() {
 		e.inHandler.Store(false)
+		e.appRunning.Store(false) // also when application code called runtime.Goexit
 		if counted {
 			e.active.Add(-1)
 		}
@@ -432,11 +449,13 @@ func (e *Endpoint) handleSend(ctx context.Context, f ocppj.Frame) {
 		}
 		return sd.DispatchSend(ctx, e.cfg.Peer, f.Action, f.Payload)
 	}
+	e.appRunning.Store(true)
 	if e.cfg.HandlerInterceptor != nil {
 		err = e.intercept(ctx, info, f, run)
 	} else {
 		err = run(ctx)
 	}
+	e.appRunning.Store(false)
 	returned = true
 }
 
@@ -452,18 +471,21 @@ func (e *Endpoint) handle(f ocppj.Frame) {
 	// The answer is decided and queued by deferred code, so that a CALL is
 	// answered also when the authorizer, the handler or the interceptor
 	// calls runtime.Goexit; runDispatcher then goes on with the next one.
+	// Functions registered with ocpp.AfterResponse run once the result is
+	// queued (the writer sends queued results before new CALLs, so what
+	// they send goes out after the response), by deferred code of their
+	// own, which runs however answer ends.
+	defer func() {
+		if fs := afterList.Take(); len(fs) > 0 {
+			go e.runAfter(f, fs, afterList)
+		}
+	}()
 	defer func() {
 		if !returned {
 			e.log.Error("handler did not return normally (runtime.Goexit)", "action", f.Action, "message_id", f.ID)
 			result, err = nil, errExited
 		}
 		e.answer(f, start, result, err)
-		// Functions registered with ocpp.AfterResponse run once the result
-		// is queued: the writer sends queued results before new CALLs, so
-		// what they send goes out after the response.
-		if fs := afterList.Take(); len(fs) > 0 {
-			go e.runAfter(f, fs, afterList)
-		}
 	}()
 	if err = e.authorizeIncoming(e.ctx, info, f); err != nil {
 		returned = true
@@ -481,16 +503,25 @@ func (e *Endpoint) handle(f ocppj.Frame) {
 		result, err = e.cfg.Dispatcher.Dispatch(ctx, e.cfg.Peer, f.Action, f.Payload)
 		return err
 	}
+	e.appRunning.Store(true)
 	if e.cfg.HandlerInterceptor != nil {
 		err = e.intercept(hctx, info, f, run)
 	} else {
 		err = run(hctx)
 	}
+	e.appRunning.Store(false)
 	returned = true
 }
 
 // answer reports the end of the incoming CALL f and queues its answer: the
 // handler's result, or a CALLERROR for err.
+//
+// err is the application's (the handler's, the interceptor's, or the
+// authorizer's refusal it wraps), and so are the methods that choosing the
+// CALLERROR calls on it (Is, As, Unwrap, Error). They run here under the
+// same containment as the handler: one that panics or calls
+// runtime.Goexit is logged, and the CALL is answered with InternalError
+// all the same, by deferred code.
 func (e *Endpoint) answer(f ocppj.Frame, start time.Time, result json.RawMessage, err error) {
 	if err == nil && !isObject(result) {
 		err = errors.New("handler returned no response object")
@@ -501,8 +532,23 @@ func (e *Endpoint) answer(f ocppj.Frame, start time.Time, result json.RawMessage
 		e.sendResult(ocppj.Frame{Type: ocppj.CallResult, ID: f.ID, Payload: result})
 		return
 	}
-	e.sendResult(ocppj.Frame{Type: ocppj.CallError, ID: f.ID, ErrorCode: e.errorCode(err, f), Description: e.limit(e.description(err)),
-		Details: e.details(err)})
+	out := ocppj.Frame{Type: ocppj.CallError, ID: f.ID, ErrorCode: ocpp.InternalError}
+	returned := false
+	defer func() {
+		e.appRunning.Store(false)
+		if r := recover(); r != nil {
+			_ = e.recoveredFrom("the handler's error did not return normally when inspected; sent InternalError", f, r)
+			out = ocppj.Frame{Type: ocppj.CallError, ID: f.ID, ErrorCode: ocpp.InternalError}
+		} else if !returned {
+			e.log.Error("the handler's error did not return normally when inspected (runtime.Goexit); sent InternalError", "action", f.Action,
+				"message_id", f.ID)
+			out = ocppj.Frame{Type: ocppj.CallError, ID: f.ID, ErrorCode: ocpp.InternalError}
+		}
+		e.sendResult(out)
+	}()
+	e.appRunning.Store(true) // err's methods are application code
+	out.ErrorCode, out.Description, out.Details = e.errorCode(err, f), e.limit(e.description(err)), e.details(err)
+	returned = true
 }
 
 // details returns the CALLERROR details: a *ocpp.CallError's own, when they
