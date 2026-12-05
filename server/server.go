@@ -745,9 +745,14 @@ func (s *Server) Serve(ln net.Listener) error {
 // (within the bound of the closing handshake) or ctx ends.
 //
 // It does not wait for application code: a handler that is still running,
-// onConnect and onDisconnect (which may call Shutdown), Metrics and the
-// other observations. What still runs is counted (Stats.Lingering) and no
-// goroutine of the library waits for it.
+// and onConnect and onDisconnect (which may call Shutdown). What still runs
+// is counted (Stats.Lingering) and no goroutine of the library waits for
+// it. The observations (Metrics, the frame and decision observers, log
+// records) queued before it returns are delivered before it returns,
+// within what remains of ctx and at most 500 ms: what is still queued then
+// is dropped and counted (Stats.ObservationsDropped), and a callback still
+// running is not waited for. The observations of what happens afterwards
+// (a refusal, a session that ends later) are delivered as before.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
@@ -771,11 +776,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		n := s.active
 		s.mu.Unlock()
 		if n == 0 {
+			s.obs.Settle(obsq.BoundBy(ctx))
 			return nil
 		}
 		select {
 		case <-t.C:
 		case <-ctx.Done():
+			s.obs.Settle(0)
 			return ctx.Err()
 		}
 	}
@@ -786,7 +793,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // connections close when their closing handshakes have ended (within 10 s
 // each), and a session's goroutines return then, its dispatcher with the
 // handler it runs; each session's Done says when. Shutdown waits for the
-// connections, not for the handlers.
+// connections, not for the handlers. Close does not wait for the
+// observations either: those still queued when it returns are dropped and
+// counted (Stats.ObservationsDropped); those of what happens afterwards
+// (the sessions' ends) are delivered.
 //
 // Close is safe to call more than once and from multiple goroutines: every
 // call returns nil.

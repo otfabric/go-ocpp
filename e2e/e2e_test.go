@@ -393,11 +393,13 @@ func TestReconnectStopsOnClose(t *testing.T) {
 	if err := c.Call(context.Background(), "Heartbeat", nil, nil); !errors.Is(err, ocpp.ErrNotConnected) {
 		t.Errorf("call while reconnecting: %v", err)
 	}
+	// Close delivers the reports queued before it (or drops and counts them
+	// past its bound), and the supervisor reports nothing after it.
 	_ = c.Close()
 	n := attempts.Load()
-	time.Sleep(20 * time.Millisecond)
+	<-c.Done()
 	if attempts.Load() != n {
-		t.Error("attempts continued after Close")
+		t.Error("attempts reported after Close returned")
 	}
 }
 

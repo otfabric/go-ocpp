@@ -128,7 +128,17 @@ same connection.
   and counted (`Stats().ObservationsDropped` of the client and the
   server), and before the next delivery the library logs at Warn
   "observations dropped" with the count, through the application's own
-  handler. A fact is not reported when the process dies before it. The
+  handler. A fact is not reported when the process dies before it.
+- <a id="after-close"></a>After `Close`: the client's `Close` and
+  `Shutdown` and the server's `Shutdown` deliver the observations queued
+  before them before they return, within their bound (500 ms, and what
+  remains of the context of `Shutdown`); what is still queued then is
+  dropped and counted (`Stats().ObservationsDropped`, not announced), and
+  a callback still running is not waited for: it is the only one that may
+  still run after they return. The server's `Close` waits for none: what
+  is queued when it returns is dropped and counted. Observations of what
+  happens afterwards (a refusal by a server that was shut down, a session
+  that ends later) are delivered as before. The
   counts in `Stats()` (sessions, lingering sessions, dropped
   observations, `AfterResponse` functions and message decisions running,
   refused and timed out) are kept by the library and call no application

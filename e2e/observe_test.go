@@ -121,8 +121,16 @@ func TestObservability(t *testing.T) {
 	_ = c.Close()
 	eventually(t, "the session to end", func() bool { return disconnected.Load() == 1 })
 	// The observations are delivered from a goroutine of the library.
+	wantLogs := []string{`"station_id":"OBS"`, `"msg":"station connected"`, `"msg":"call done"`, `"msg":"call handled"`, `"msg":"connection refused"`}
 	eventually(t, "the observations", func() bool {
-		return srvMetrics.disconnects.Load() == 1 && srvMetrics.failed.Load() == 1 && cliMetrics.disconnects.Load() == 1 && frames.Load() == 8
+		out := logs.String()
+		for _, want := range wantLogs {
+			if !strings.Contains(out, want) {
+				return false
+			}
+		}
+		return srvMetrics.disconnects.Load() == 1 && srvMetrics.failed.Load() == 1 && cliMetrics.disconnects.Load() == 1 && frames.Load() == 8 &&
+			cliMetrics.done.Load() == 1 && cliMetrics.handled.Load() == 1
 	})
 
 	if intercepted.Load() != 4 {
@@ -142,7 +150,7 @@ func TestObservability(t *testing.T) {
 	if strings.Contains(out, password) {
 		t.Errorf("a password appears in the logs:\n%s", out)
 	}
-	for _, want := range []string{`"station_id":"OBS"`, `"msg":"station connected"`, `"msg":"call done"`, `"msg":"call handled"`, `"msg":"connection refused"`} {
+	for _, want := range wantLogs {
 		if !strings.Contains(out, want) {
 			t.Errorf("logs lack %s", want)
 		}

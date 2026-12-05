@@ -433,7 +433,9 @@ fields into `ocpp201.CertificateHashDataType` and its siblings.
   goroutine of the client or server from a bounded queue, in order; what
   does not fit is dropped and counted (`Stats().ObservationsDropped`), and
   the next delivery logs how many. A callback that blocks holds up only
-  that delivery. The client's `OnConnect` and `OnDisconnect` are reported
+  that delivery. The client's `Close` and the server's `Shutdown` deliver
+  what is queued before they return, within their bound, and drop and
+  count the rest ([OBSERVABILITY.md](OBSERVABILITY.md#after-close)). The client's `OnConnect` and `OnDisconnect` are reported
   in order with its state changes, like the state handler.
 - Application code that may run long is bounded by the library, counted
   and given its own goroutine: a message authorizer deciding an incoming

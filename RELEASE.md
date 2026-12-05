@@ -46,7 +46,11 @@ says what to check.
   the queue is dropped and counted (`Stats().ObservationsDropped`), and the
   next delivery logs the count at Warn. The frame observer gets a copy of
   the frame. A `runtime.Goexit` in an observation ends only the delivering
-  goroutine; it no longer closes the connection.
+  goroutine; it no longer closes the connection. The client's `Close` and
+  `Shutdown` and the server's `Shutdown` deliver what is queued before
+  they return, within 500 ms (and the context of `Shutdown`); past that,
+  what is still queued is dropped and counted. The server's `Close` drops
+  and counts what is queued when it returns.
 - The message authorizer's decision about an incoming message runs on a
   goroutine of its own with the response timeout as its context's
   deadline, and is waited for at most that long: past it the message is
@@ -146,7 +150,9 @@ Neither switches over `DecisionOutcome`.
   `TestCallBehindRateLimitedSendDropped`,
   `TestOutgoingAuthorizerGoexitObserved`. `server`:
   `TestHandshakeCompletedDuringShutdown`. `client`:
-  `TestClosedBeforeRedialDoesNotDial`. `internal/obsq`: the queue and
+  `TestClosedBeforeRedialDoesNotDial`. `e2e/settle_test.go`:
+  `TestCloseDeliversQueuedObservations`,
+  `TestCloseDropsObservationsPastItsBound`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
@@ -154,7 +160,8 @@ Neither switches over `DecisionOutcome`.
   `TestAuthorizerStallIsPerStationAndFailsClosed`, which pass there too:
   they show that a stall stays with its own station.
 - Tests that read an observation right after the operation that caused it
-  now wait for it.
+  now wait for it (`TestReconnectStopsOnClose` compares the attempts
+  reported once `Close` has returned with those at `Done`).
 - TESTING.md lists the C1-C12 rows of otfabric/engineering's callback
   regression evidence for every callback.
 

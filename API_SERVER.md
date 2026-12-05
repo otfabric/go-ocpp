@@ -299,12 +299,21 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   waits until their connections have closed (within the bound of the
   closing handshake) or ctx ends. It does not wait for application code:
   a handler still running, onConnect and onDisconnect (which may call
-  `Shutdown` themselves), the observations. What still runs is counted
+  `Shutdown` themselves). What still runs is counted
   (`Stats().Lingering`), and no goroutine of the library waits for it.
+  The observations queued before it returns are delivered before it
+  returns, within what remains of ctx and at most 500 ms; what is still
+  queued then is dropped and counted (`Stats().ObservationsDropped`), and
+  a callback still running is not waited for. Observations of what
+  happens afterwards (a refusal, a session that ends later) are delivered
+  as before.
   `ListenAndServe` and `Serve` then return `ocpp.ErrClosed`.
 - `Close` closes at once, without waiting: frames still queued or being
   written are dropped, and it returns before the connections have closed
-  (each session's `Done` says when its goroutines have returned). It is
+  (each session's `Done` says when its goroutines have returned).
+  Observations still queued when it returns are dropped and counted
+  (`Stats().ObservationsDropped`); those of the sessions' ends, later, are
+  delivered. It is
   safe to call more than once and from multiple goroutines, and returns
   nil.
 - `Session.Shutdown(ctx)` is the same for one session: it drains it

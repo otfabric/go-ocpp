@@ -20,10 +20,12 @@
 package obsq
 
 import (
+	"context"
 	"fmt"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Bounds of a Queue.
@@ -33,6 +35,9 @@ const (
 	// MaxBytes bounds the size of the observations a queue holds, frames
 	// and log records copied for delivery included.
 	MaxBytes = 4 << 20
+	// CloseBound is the most a client's Close and a server's Shutdown wait
+	// for the observations queued before them to be delivered (Settle).
+	CloseBound = 500 * time.Millisecond
 )
 
 // itemSize is the size counted for an observation without a payload.
@@ -45,6 +50,7 @@ type Queue struct {
 	items       []item
 	bytes       int
 	running     bool
+	idle        chan struct{} // closed when the delivering goroutine ends
 	unannounced uint64
 
 	dropped   atomic.Uint64
@@ -82,7 +88,10 @@ func (q *Queue) Post(what string, size int, fn func()) bool {
 	q.items = append(q.items, item{what: what, size: size, fn: fn})
 	q.bytes += size
 	start := !q.running
-	q.running = true
+	if start {
+		q.running = true
+		q.idle = make(chan struct{})
+	}
 	q.mu.Unlock()
 	if start {
 		go q.work()
@@ -101,6 +110,51 @@ func (q *Queue) Idle() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return !q.running
+}
+
+// Settle waits, at most bound, until everything queued has been delivered,
+// and then drops what is still queued: it is counted as dropped (Dropped),
+// and not announced, since nothing that follows may be delivered. A
+// callback that is still running is not waited for past bound. Settle
+// returns how many it dropped. Observations posted afterwards are delivered
+// as before.
+func (q *Queue) Settle(bound time.Duration) int {
+	q.mu.Lock()
+	if !q.running {
+		q.mu.Unlock()
+		return 0
+	}
+	idle := q.idle
+	q.mu.Unlock()
+	if bound > 0 {
+		t := time.NewTimer(bound)
+		defer t.Stop()
+		select {
+		case <-idle:
+			return 0
+		case <-t.C:
+		}
+	}
+	q.mu.Lock()
+	n := len(q.items)
+	clear(q.items)
+	q.items = q.items[:0]
+	q.bytes = 0
+	q.mu.Unlock()
+	q.dropped.Add(uint64(n))
+	return n
+}
+
+// BoundBy returns how long Settle may wait within ctx: CloseBound, or
+// what remains of ctx when that is less, and nothing once ctx has ended.
+func BoundBy(ctx context.Context) time.Duration {
+	if ctx.Err() != nil {
+		return 0
+	}
+	if d, ok := ctx.Deadline(); ok {
+		return min(CloseBound, time.Until(d))
+	}
+	return CloseBound
 }
 
 // work delivers the queue until it is empty. A callback that calls
@@ -122,6 +176,7 @@ func (q *Queue) work() {
 		}
 		if len(q.items) == 0 {
 			q.running = false
+			close(q.idle)
 			q.items = nil
 			q.unannounced = 0
 			q.mu.Unlock()
