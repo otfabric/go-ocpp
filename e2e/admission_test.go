@@ -209,8 +209,9 @@ func TestAuthenticatorNotAskedAfterShutdown(t *testing.T) {
 	if n := asked.Load(); n != 0 {
 		t.Fatalf("the Authenticator was asked %d times after Shutdown", n)
 	}
-	failed := obs.snapshot().failed
-	if len(failed) != 1 || !errors.Is(failed[0], ocpp.ErrClosed) {
-		t.Fatalf("OnConnectFailed %v, want ErrClosed", failed)
-	}
+	// Observations are delivered on the server's observation goroutine.
+	eventually(t, "OnConnectFailed with ErrClosed", func() bool {
+		failed := obs.snapshot().failed
+		return len(failed) == 1 && errors.Is(failed[0], ocpp.ErrClosed)
+	})
 }
