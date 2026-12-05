@@ -21,8 +21,10 @@ records) are delivered from a bounded queue, dropped and counted when it
 is full; the message authorizer's decisions about incoming messages have a
 deadline and a budget; `AfterResponse` functions have a budget; a session
 is removed when its connection closes, and one whose application code
-still runs is counted against `WithMaxStations`; `Close` and `Shutdown`
-wait for no application code. A response that arrives behind a full
+still runs is counted against `WithMaxStations`; `Close` waits for no
+application code, and the server's `Shutdown` only for the session
+handlers, within its context and the response timeout, counting a call it stops
+waiting for. A response that arrives behind a full
 incoming queue is read, not reported as a timeout. New API: `Stats` and
 `WithMaxAfterResponse` on the client and the server,
 `ocpp.DecisionTimedOut`. No dependency changes; the policy pin is
@@ -46,7 +48,13 @@ says what to check.
   the queue is dropped and counted (`Stats().ObservationsDropped`), and the
   next delivery logs the count at Warn. The frame observer gets a copy of
   the frame. A `runtime.Goexit` in an observation ends only the delivering
-  goroutine; it no longer closes the connection.
+  goroutine; it no longer closes the connection. The client's `Close` and
+  `Shutdown` and the server's `Shutdown` deliver what is queued before
+  they return, within 500 ms (and the context of `Shutdown`); past that,
+  what is still queued is dropped and counted
+  (`Stats().ObservationsDropped`), and a callback still running is counted
+  as abandoned (`Stats().ObservationsAbandoned`). The server's `Close`
+  drops and counts what is queued when it returns, the same way.
 - The message authorizer's decision about an incoming message runs on a
   goroutine of its own with the response timeout as its context's
   deadline, and is waited for at most that long: past it the message is
@@ -66,9 +74,26 @@ says what to check.
   connection has closed. A session whose handler, onConnect or
   onDisconnect still runs after it ended, or that was replaced, counts
   against `WithMaxStations` until they return (`Stats().Lingering`).
-- `Server.Shutdown` waits for the connections to close, not for handlers,
-  onConnect or onDisconnect; the drain of `Server.Shutdown` and
-  `Session.Shutdown` ends at the response timeout at the latest.
+- `Server.Shutdown` waits for the connections to close, not for handlers;
+  the drain of `Server.Shutdown` and `Session.Shutdown` ends
+  at the response timeout at the latest.
+- `Server.Shutdown` now waits for the session handler within its context:
+  for the onConnect and onDisconnect calls that run, the onDisconnect of
+  the sessions it closed included, until they return, ctx ends or the
+  response timeout passes (never unbounded: `WithResponseTimeout` with
+  zero or a negative value means the default, 30 s). Each call still running then is counted once as abandoned (new
+  `Stats().SessionHandlersAbandoned`) and runs on, and `Shutdown` returns
+  an error that matches `ocpp.ErrClosed` and ctx's error
+  (`context.DeadlineExceeded` when the response timeout passed first);
+  every error it returns now matches `ocpp.ErrClosed`. Called from a
+  session handler, `Shutdown` waits for that call too, until ctx ends or
+  the response timeout passes. `Server.Close` returns at once and counts
+  each session handler call that runs, the one it is called from
+  included.
+- `Session.Done` is closed after the session no longer holds the server
+  for its dispatcher: once it is, `Stats().Lingering` no longer counts the
+  session for its handlers. An onDisconnect that panics releases its
+  session (it no longer lingers).
 - `Client.Close` reports `Closed` to the state handler from a goroutine of
   the library and does not wait for it; it does not wait for a handler
   that runs, nor for a redial that is dialing. `Done` is closed by the last
@@ -146,7 +171,17 @@ Neither switches over `DecisionOutcome`.
   `TestCallBehindRateLimitedSendDropped`,
   `TestOutgoingAuthorizerGoexitObserved`. `server`:
   `TestHandshakeCompletedDuringShutdown`. `client`:
-  `TestClosedBeforeRedialDoesNotDial`. `internal/obsq`: the queue and
+  `TestClosedBeforeRedialDoesNotDial`. `e2e/settle_test.go`:
+  `TestCloseDeliversQueuedObservations`,
+  `TestCloseDropsObservationsPastItsBound`,
+  `TestServerCloseDropsQueuedObservations`. `e2e/teardown_test.go`:
+  `TestShutdownBoundsTheWaitForOnDisconnect`,
+  `TestShutdownWaitsForOnDisconnect`, `TestCloseCountsRunningOnDisconnect`,
+  `TestCloseFromOnDisconnectReturns`, `TestShutdownBoundsTheWaitForOnConnect`,
+  `TestShutdownWaitsForOnConnect`,
+  `TestPanickingOnDisconnectReleasesItsSession`;
+  `TestShutdownFromOnDisconnectReturns` now expects the bounded wait and
+  the count. `server`: `TestShutdownBoundsTheSessionHandlerWait`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
@@ -154,7 +189,10 @@ Neither switches over `DecisionOutcome`.
   `TestAuthorizerStallIsPerStationAndFailsClosed`, which pass there too:
   they show that a stall stays with its own station.
 - Tests that read an observation right after the operation that caused it
-  now wait for it.
+  now wait for it (`TestReconnectStopsOnClose` compares the attempts
+  reported once `Close` has returned with those at `Done`;
+  `TestServerCloseTwiceAndConcurrently` checks onDisconnect and the
+  lingering count once `Shutdown` has returned).
 - TESTING.md lists the C1-C12 rows of otfabric/engineering's callback
   regression evidence for every callback.
 

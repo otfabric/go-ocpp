@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
@@ -22,47 +23,51 @@ import (
 // WebSocket does.
 func TestPingWhileReaderWaitsForRoom(t *testing.T) {
 	checkNoLeak(t)
-	conn := newFakeConn()
-	conn.pongWhileReading = true
-	release := make(chan struct{})
-	var once sync.Once
-	free := func() { once.Do(func() { close(release) }) }
-	var handled atomic.Int64
-	d := ocpp.DispatcherFunc(func(ctx context.Context, p ocpp.Peer, action string, payload json.RawMessage) (json.RawMessage, error) {
-		<-release
-		handled.Add(1)
-		return json.RawMessage(`{}`), nil
-	})
-	e := newEndpoint(conn, ocpp.V201, ocpp.CSMS, d, func(c *Config) { c.PingInterval = 5 * time.Millisecond })
-	t.Cleanup(func() { free(); _ = e.Close() })
-	up := func(when string) {
-		t.Helper()
-		if err := e.Err(); err != nil {
-			t.Fatalf("%s: the endpoint ended: %v", when, err)
+	// In a bubble the pings time out only once every goroutine is blocked:
+	// a reader that is runnable but not scheduled does not miss a pong.
+	synctest.Test(t, func(t *testing.T) {
+		conn := newFakeConn()
+		conn.pongWhileReading = true
+		release := make(chan struct{})
+		var once sync.Once
+		free := func() { once.Do(func() { close(release) }) }
+		var handled atomic.Int64
+		d := ocpp.DispatcherFunc(func(ctx context.Context, p ocpp.Peer, action string, payload json.RawMessage) (json.RawMessage, error) {
+			<-release
+			handled.Add(1)
+			return json.RawMessage(`{}`), nil
+		})
+		e := newEndpoint(conn, ocpp.V201, ocpp.CSMS, d, func(c *Config) { c.PingInterval = 5 * time.Millisecond })
+		t.Cleanup(func() { free(); _ = e.Close() })
+		up := func(when string) {
+			t.Helper()
+			if err := e.Err(); err != nil {
+				t.Fatalf("%s: the endpoint ended: %v", when, err)
+			}
 		}
-	}
-	// One CALL in the handler, the queue full, and one more with the reader.
-	n := incomingQueue + 2
-	for i := range n {
-		conn.reads <- []byte(fmt.Sprintf(`[2,"%d","Heartbeat",{}]`, i))
-	}
-	eventually(t, "the reader to wait for room in the queue", func() bool {
-		up("while the queue fills")
-		return len(conn.reads) == 0 && e.queued() == incomingQueue && e.readerWaits.Load()%2 == 1
-	})
-	// Ten pings while the reader waits: none of them can be answered.
-	sent := conn.pings.Load()
-	eventually(t, "ten pings while the reader waits", func() bool { up("while the reader waits"); return conn.pings.Load() >= sent+10 })
-	up("after ten pings without a pong")
+		// One CALL in the handler, the queue full, and one more with the reader.
+		n := incomingQueue + 2
+		for i := range n {
+			conn.reads <- []byte(fmt.Sprintf(`[2,"%d","Heartbeat",{}]`, i))
+		}
+		eventually(t, "the reader to wait for room in the queue", func() bool {
+			up("while the queue fills")
+			return len(conn.reads) == 0 && e.queued() == incomingQueue && e.readerWaits.Load()%2 == 1
+		})
+		// Ten pings while the reader waits: none of them can be answered.
+		sent := conn.pings.Load()
+		eventually(t, "ten pings while the reader waits", func() bool { up("while the reader waits"); return conn.pings.Load() >= sent+10 })
+		up("after ten pings without a pong")
 
-	free()
-	eventually(t, "every queued CALL to be handled", func() bool { up("while the queue empties"); return handled.Load() == int64(n) })
-	// The reader reads again, and so do the pongs arrive.
-	sent = conn.pings.Load()
-	eventually(t, "pings after the reader went on", func() bool { up("after the queue emptied"); return conn.pings.Load() >= sent+3 })
-	if e.readerWaits.Load()%2 != 0 {
-		t.Error("the reader is still marked as waiting")
-	}
+		free()
+		eventually(t, "every queued CALL to be handled", func() bool { up("while the queue empties"); return handled.Load() == int64(n) })
+		// The reader reads again, and so do the pongs arrive.
+		sent = conn.pings.Load()
+		eventually(t, "pings after the reader went on", func() bool { up("after the queue emptied"); return conn.pings.Load() >= sent+3 })
+		if e.readerWaits.Load()%2 != 0 {
+			t.Error("the reader is still marked as waiting")
+		}
+	})
 }
 
 // A peer that answers no ping while the reader reads is still lost, with

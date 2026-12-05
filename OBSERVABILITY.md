@@ -128,7 +128,23 @@ same connection.
   and counted (`Stats().ObservationsDropped` of the client and the
   server), and before the next delivery the library logs at Warn
   "observations dropped" with the count, through the application's own
-  handler. A fact is not reported when the process dies before it. The
+  handler. A fact is not reported when the process dies before it.
+- <a id="after-close"></a>After `Close`: the client's `Close` and
+  `Shutdown` and the server's `Shutdown` deliver the observations queued
+  before them before they return, within their bound (500 ms, and what
+  remains of the context of `Shutdown`); what is still queued then is
+  dropped and counted (`Stats().ObservationsDropped`, not announced), and
+  a callback still running is not waited for: it is counted as abandoned
+  (`Stats().ObservationsAbandoned`), and it is the only one that may still
+  run after they return. The server's `Close` waits for none: what is
+  queued when it returns is dropped and counted the same way, and a
+  callback that runs is counted as abandoned. Observations of what
+  happens afterwards (a refusal by a server that was shut down, a session
+  that ends later) are delivered as before. The server's `Shutdown` waits
+  for the onConnect and onDisconnect calls that run within its context
+  and the response timeout; each call still running then, and each that runs when `Close`
+  returns, is counted once (`Stats().SessionHandlersAbandoned`) and runs
+  on, its session counted in `Stats().Lingering` until it returns. The
   counts in `Stats()` (sessions, lingering sessions, dropped
   observations, `AfterResponse` functions and message decisions running,
   refused and timed out) are kept by the library and call no application
@@ -190,5 +206,7 @@ closed once the client is closed. `server.WithSessionHandler` reports
 sessions starting and ending, on the goroutine of the station's HTTP
 request, onDisconnect after onConnect has returned and the connection has
 closed; the session is removed, and `OnDisconnect` observed, when its
-connection closes, without waiting for them. An onConnect that does not
+connection closes, without waiting for them. The server's `Shutdown`
+waits for both within its context and the response timeout
+([after Close](#after-close)). An onConnect that does not
 return normally is recovered and logged, and the session goes on.

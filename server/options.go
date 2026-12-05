@@ -102,7 +102,9 @@ func WithoutAuthentication() Option { return func(o *options) { o.noAuth = true 
 // HTTP request that carried the station's handshake, onDisconnect after
 // onConnect has returned. Neither holds up the server: the session is
 // removed, and its end observed, when its connection closes, whether or
-// not onConnect has returned, and Shutdown does not wait for them. A
+// not onConnect has returned. Shutdown waits for both within its context
+// and the response timeout, and counts a call it stops waiting for
+// (Stats.SessionHandlersAbandoned). A
 // session whose onConnect or onDisconnect still runs after it has ended
 // still counts against WithMaxStations (Stats.Lingering). An onConnect
 // that does not return normally is recovered and logged with its stack,
@@ -160,7 +162,9 @@ func WithHandshakeTimeout(d time.Duration) Option {
 }
 
 // WithResponseTimeout sets how long a CALL to a station waits for its
-// response.
+// response (DefaultResponseTimeout when d is zero or negative: no value
+// disables it). It also bounds the drain of Shutdown, the wait of Shutdown
+// for the session handlers, and a decision of the message authorizer.
 func WithResponseTimeout(d time.Duration) Option {
 	return func(o *options) { o.responseTimeout = d }
 }

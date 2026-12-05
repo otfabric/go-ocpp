@@ -180,7 +180,10 @@ not decide, and what they leave to the application:
   bounded queue per client or server (1024 entries, 4 MiB); a callback or
   log handler slower than what is observed loses what does not fit. The
   loss is counted (`Stats().ObservationsDropped`) and logged at Warn
-  before the next delivery, but the facts themselves are gone.
+  before the next delivery, but the facts themselves are gone. So is what
+  is still queued when the client's `Close` or the server's `Shutdown`
+  reaches its bound (500 ms), or when the server's `Close` returns:
+  counted, not announced.
 - **A message over `WithMaxMessageSize` is not a typed fact.** The
   WebSocket library closes the connection with 1009 and returns an error
   of no exported type; the connection's end is reported

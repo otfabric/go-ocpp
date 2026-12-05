@@ -939,12 +939,18 @@ func (c *Client) Send(ctx context.Context, action string, req any) error {
 // waited for. It does not wait for application code: a handler that is
 // running, and so the dispatcher that runs it (Close may be called from
 // a handler), functions registered with ocpp.AfterResponse, the state
-// handler and the observations. Every other call, during or after that
-// one, returns nil at once and does nothing. Done is closed once
-// everything has returned. Close reports Closed to the state handler from
-// a goroutine of the library, after the changes before it, and does not
-// wait for it.
-func (c *Client) Close() error {
+// handler. The observations (metrics callbacks, the frame and decision
+// observers, log records) queued before it returns are delivered before it
+// returns, within 500 ms: what is still queued then is dropped and counted
+// (Stats().ObservationsDropped), and a callback still running is not
+// waited for (Stats().ObservationsAbandoned). Every other call, during or
+// after that one, returns nil at once and does nothing. Done is closed once everything has returned.
+// Close reports Closed to the state handler from a goroutine of the
+// library, after the changes before it, and does not wait for it.
+func (c *Client) Close() error { return c.close(obsq.CloseBound) }
+
+// close closes the client, waiting at most settle for the observations.
+func (c *Client) close(settle time.Duration) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -970,6 +976,7 @@ func (c *Client) Close() error {
 	c.maybeDoneLocked()
 	c.mu.Unlock()
 	c.deliverAsync()
+	c.obs.Settle(settle)
 	return nil
 }
 
@@ -1031,8 +1038,9 @@ func checkHeader(name, value string) error {
 // of CALLs from the CSMS that have not started, waits until what is in
 // flight is done (the calls already made have their answers, the handlers
 // that have started have answered, and every queued frame, SENDs and
-// answers included, is written) or until ctx ends, and then closes like Close. It
-// returns ctx.Err() when ctx ended first; the client is closed either way.
+// answers included, is written) or until ctx ends, and then closes like Close,
+// delivering the observations within what remains of ctx and at most 500 ms.
+// It returns ctx.Err() when ctx ended first; the client is closed either way.
 // Called from a handler, it waits for that handler and so until ctx ends:
 // close from a handler with Close, or with Shutdown in ocpp.AfterResponse.
 func (c *Client) Shutdown(ctx context.Context) error {
@@ -1053,7 +1061,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 		}
 		t.Stop()
 	}
-	_ = c.Close()
+	_ = c.close(obsq.BoundBy(ctx))
 	return err
 }
 

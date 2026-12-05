@@ -23,7 +23,9 @@ of the server's accept loop or of `Shutdown` waits for application code.
   handler or onConnect still runs, and counts such a session against
   `WithMaxStations` (`Stats().Lingering`). onDisconnect runs after
   onConnect has returned and the connection has closed. `Shutdown` waits
-  for the connections, not for application code.
+  for the connections and for onConnect and onDisconnect (within its
+  context and the response timeout, then counted in `Stats().SessionHandlersAbandoned`),
+  not for other application code; its errors match `ocpp.ErrClosed`.
 - `Client.Close` reports `Closed` from a goroutine of the library and
   returns without waiting for it, for a running handler, or for a dial in
   progress.
@@ -54,6 +56,10 @@ What to do:
 - Code that waited in `Server.Shutdown` for handlers to finish: a handler
   that must finish watches its context, which ends when the connection
   closes; `Stats().Lingering` says how many still run.
+- An onConnect or onDisconnect that calls `Server.Shutdown`: it now waits
+  for that call until its context ends or the response timeout passes;
+  call `Server.Close` there, or `Shutdown` from another goroutine. Code that
+  compared the error of `Shutdown` with `ctx.Err()`: use `errors.Is`.
 - A retry after `ErrTimeout`: the CALL may have been executed; retry only
   idempotent requests (ERRORS.md, Retries).
 

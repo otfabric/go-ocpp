@@ -191,8 +191,13 @@ func TestAuthenticatorLateDecision(t *testing.T) {
 		if err := <-errc; !errors.As(err, &he) || he.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("Connect: %v, want HTTP 503", err)
 		}
+		// Observed from the delivery goroutine: wait for both.
+		eventually(t, "the decision and the refusal reported", func() bool {
+			got := obs.snapshot()
+			return len(got.decisions) == 1 && len(got.failed) == 1
+		})
 		got := obs.snapshot()
-		if len(got.decisions) != 1 || got.decisions[0].Outcome != ocpp.DecisionEnded {
+		if got.decisions[0].Outcome != ocpp.DecisionEnded {
 			t.Fatalf("decisions %+v", got.decisions)
 		}
 		if !errors.Is(got.failed[0], ocpp.ErrDecisionEnded) || !errors.Is(got.failed[0], ocpp.ErrClosed) {
@@ -443,7 +448,9 @@ func TestMessageAuthorizerRefuseAllSweep(t *testing.T) {
 					sess := waitStation(t, srv, "SWEEP")
 					// The server reports the session after it registers it:
 					// wait for that, so that its decisions can be joined to it.
-					eventually(t, "the session reported", func() bool { return len(csmsObs.snapshot().connects) == 1 })
+					eventually(t, "the session reported", func() bool {
+						return len(csmsObs.snapshot().connects) == 1 && len(csObs.snapshot().connects) == 1
+					})
 					ctx := context.Background()
 					sent := 0
 					for _, a := range actionsOf(v) {

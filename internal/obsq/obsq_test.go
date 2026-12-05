@@ -314,3 +314,75 @@ func (*levelHandler) root(t *testing.T, l *slog.Logger) *root {
 	}
 	return qh.root
 }
+
+// Settle returns at once for an idle queue, waits for the delivery of what
+// is queued within its bound, and past it drops what is still queued,
+// counted and not announced; the callback that runs is not waited for, and
+// what is posted afterwards is delivered.
+func TestSettle(t *testing.T) {
+	q := New()
+	var announced atomic.Int64
+	q.OnDrop = func(uint64) { announced.Add(1) }
+	if n := q.Settle(time.Hour); n != 0 {
+		t.Fatalf("Settle of an idle queue dropped %d", n)
+	}
+
+	var ran atomic.Int64
+	for range 3 {
+		q.Post("m", 0, func() { ran.Add(1) })
+	}
+	if n := q.Settle(time.Hour); n != 0 || ran.Load() != 3 || q.Abandoned() != 0 {
+		t.Fatalf("Settle dropped %d, abandoned %d, %d of 3 delivered", n, q.Abandoned(), ran.Load())
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	q.Post("blocks", 0, func() { close(entered); <-release })
+	<-entered
+	for range 4 {
+		q.Post("m", 0, func() { ran.Add(1) })
+	}
+	if n := q.Settle(time.Millisecond); n != 4 || q.Dropped() != 4 || q.Abandoned() != 1 {
+		t.Fatalf("Settle past its bound dropped %d (counted %d), abandoned %d, want 4 and 1", n, q.Dropped(), q.Abandoned())
+	}
+	close(release)
+	eventually(t, "the queue to be idle", q.Idle)
+	q.Post("m", 0, func() { ran.Add(1) })
+	eventually(t, "a later observation", func() bool { return ran.Load() == 4 })
+	if announced.Load() != 0 {
+		t.Fatal("the drop of Settle was announced")
+	}
+
+	// Without a bound, nothing is waited for.
+	entered, release = make(chan struct{}), make(chan struct{})
+	q.Post("blocks", 0, func() { close(entered); <-release })
+	<-entered
+	q.Post("m", 0, func() {})
+	if n := q.Settle(0); n != 1 || q.Abandoned() != 2 {
+		t.Fatalf("Settle(0) dropped %d, abandoned %d in all, want 1 and 2", n, q.Abandoned())
+	}
+	close(release)
+	eventually(t, "the queue to be idle", q.Idle)
+}
+
+// BoundBy is CloseBound, less when ctx ends sooner, nothing once it has
+// ended.
+func TestBoundBy(t *testing.T) {
+	if d := BoundBy(context.Background()); d != CloseBound {
+		t.Fatalf("BoundBy without a deadline = %v", d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	if d := BoundBy(ctx); d != CloseBound {
+		t.Fatalf("BoundBy with a later deadline = %v", d)
+	}
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), CloseBound/2)
+	defer cancel()
+	if d := BoundBy(ctx); d <= 0 || d > CloseBound/2 {
+		t.Fatalf("BoundBy with a sooner deadline = %v", d)
+	}
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if d := BoundBy(ended); d != 0 {
+		t.Fatalf("BoundBy of an ended context = %v", d)
+	}
+}

@@ -100,7 +100,10 @@ Implemented in the client and server (Phase 2); see
   are delivered from a bounded queue by a goroutine of the library, and
   dropped and counted when it is full, so that one sink shared by every
   station cannot let one station's traffic stall another, the accepting
-  of connections or `Shutdown` ([API.md](API.md#concurrency)).
+  of connections or `Shutdown` ([API.md](API.md#concurrency)). `Shutdown`
+  waits for the server's session handlers, within its context and the
+  response timeout (never unbounded), and counts a call it stops waiting
+  for.
 - Hardening tests cover slow handshakes, station floods, oversized
   messages, compression bombs, call floods, slow readers, half-open links
   and TLS refusals (expired, foreign-CA and missing client certificates,

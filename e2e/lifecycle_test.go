@@ -403,8 +403,9 @@ func TestSessionCloseTwiceAndConcurrently(t *testing.T) {
 // L1 and L2 for server.Server: Close from several goroutines at once, and
 // again afterwards, returns nil every time. Close does not wait for the
 // sessions: each ends with ErrClosed, is reported once, and Shutdown, which
-// does wait, then returns nil. Serve returns ErrClosed, and a station that
-// connects afterwards is refused.
+// waits for the connections and for onDisconnect, then returns nil, with
+// every onDisconnect returned and no session lingering. Serve returns
+// ErrClosed, and a station that connects afterwards is refused.
 func TestServerCloseTwiceAndConcurrently(t *testing.T) {
 	noLeak(t)
 	const stations = 3
@@ -448,8 +449,11 @@ func TestServerCloseTwiceAndConcurrently(t *testing.T) {
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown after Close: %v", err)
 	}
-	if n := ended.Load(); n != stations {
-		t.Fatalf("the session handler was called %d times, want %d", n, stations)
+	// A concurrent Close may count an onDisconnect that ran then
+	// (SessionHandlersAbandoned); Shutdown has waited for every one.
+	if st := srv.Stats(); ended.Load() != stations || st.Lingering != 0 {
+		t.Fatalf("after Shutdown: the session handler was called %d times, lingering %d; want %d, 0",
+			ended.Load(), st.Lingering, stations)
 	}
 	for i := range 2 {
 		if err := srv.Close(); err != nil {
