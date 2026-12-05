@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"runtime"
@@ -360,5 +361,43 @@ func TestAuthorizerStallIsPerStationAndFailsClosed(t *testing.T) {
 	<-sess.Done()
 	if n := handledA.Load(); n != 0 {
 		t.Fatalf("A's handler ran %d times without a valid decision", n)
+	}
+}
+
+// Shutdown waits for the connections, not for onDisconnect: it returns
+// while every onDisconnect is held, the sessions counted as lingering, and
+// each onDisconnect still runs once, after which none lingers.
+func TestShutdownReturnsBeforeOnDisconnect(t *testing.T) {
+	noLeak(t)
+	const stations = 3
+	gate := make(chan struct{})
+	var entered, ended atomic.Int64
+	srv, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
+		server.WithSessionHandler(nil, func(*server.Session, error) { entered.Add(1); <-gate; ended.Add(1) }))
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	})
+	for i := range stations {
+		id := fmt.Sprintf("SDH%d", i)
+		connect(t, station(t, base+id, client.WithInsecureTransport(), client.WithVersions(ocpp.V201)))
+		waitStation(t, srv, id)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown with every onDisconnect held: %v", err)
+	}
+	eventually(t, "every onDisconnect to start", func() bool { return entered.Load() == stations })
+	if st := srv.Stats(); ended.Load() != 0 || st.Lingering != stations {
+		t.Fatalf("after Shutdown: %d onDisconnect returned, %d lingering; want 0 and %d", ended.Load(), st.Lingering, stations)
+	}
+	close(gate)
+	eventually(t, "no session to linger", func() bool { return srv.Stats().Lingering == 0 })
+	if n := ended.Load(); n != stations {
+		t.Fatalf("onDisconnect ran %d times, want %d", n, stations)
 	}
 }

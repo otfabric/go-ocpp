@@ -155,7 +155,8 @@ Neither switches over `DecisionOutcome`.
   `TestClosedBeforeRedialDoesNotDial`. `e2e/settle_test.go`:
   `TestCloseDeliversQueuedObservations`,
   `TestCloseDropsObservationsPastItsBound`,
-  `TestServerCloseDropsQueuedObservations`. `internal/obsq`: the queue and
+  `TestServerCloseDropsQueuedObservations`. `e2e/teardown_test.go`:
+  `TestShutdownReturnsBeforeOnDisconnect`. `internal/obsq`: the queue and
   its wrappers (100 % of statements).
 - The regression tests of `isolation_test.go`, `teardown_test.go` and
   `TestResponseReadBehindFullIncomingQueue` fail at v0.7.1, except
@@ -164,7 +165,9 @@ Neither switches over `DecisionOutcome`.
   they show that a stall stays with its own station.
 - Tests that read an observation right after the operation that caused it
   now wait for it (`TestReconnectStopsOnClose` compares the attempts
-  reported once `Close` has returned with those at `Done`).
+  reported once `Close` has returned with those at `Done`;
+  `TestServerCloseTwiceAndConcurrently` waits for onDisconnect, which
+  `Shutdown` does not wait for).
 - TESTING.md lists the C1-C12 rows of otfabric/engineering's callback
   regression evidence for every callback.
 
