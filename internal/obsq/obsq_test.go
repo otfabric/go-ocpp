@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
@@ -668,4 +669,70 @@ func TestSecurityFactsBesideBlockedOrdinaryConsumer(t *testing.T) {
 	close(releaseSecurity)
 	close(releaseOrdinary)
 	eventually(t, "the queue to be idle", q.Idle)
+}
+
+// OBS-R03: the security lane keeps admission order. Security facts posted
+// by several goroutines, between ordinary observations whose consumer is
+// blocked, are delivered in the order they were admitted, also across a
+// callback that panics and one that calls runtime.Goexit.
+func TestSecurityFactsInAdmissionOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New()
+		q.OnPanic = func(string, any, []byte) {}
+		ordinary, releaseOrdinary := make(chan struct{}), make(chan struct{})
+		q.Post("ordinary", 0, func() { close(ordinary); <-releaseOrdinary })
+		<-ordinary
+		security, releaseSecurity := make(chan struct{}), make(chan struct{})
+		q.PostAs(Security(), "first", 0, func() { close(security); <-releaseSecurity })
+		<-security
+
+		const posters, each = 4, 50
+		var mu sync.Mutex // admission: one PostAs at a time, numbered
+		admitted := 0
+		var got []int
+		var gotMu sync.Mutex
+		deliver := func(n int) { gotMu.Lock(); got = append(got, n); gotMu.Unlock() }
+		var wg sync.WaitGroup
+		for range posters {
+			wg.Go(func() {
+				for range each {
+					mu.Lock()
+					n := admitted
+					fn := func() { deliver(n) }
+					switch n {
+					case 10:
+						fn = func() { deliver(n); panic("observer") }
+					case 20:
+						fn = func() { deliver(n); runtime.Goexit() }
+					}
+					if q.PostAs(Security(), "security", 0, fn) {
+						admitted++
+					} else {
+						t.Errorf("security fact %d not admitted", n)
+					}
+					mu.Unlock()
+					q.Post("ordinary", 0, func() {})
+				}
+			})
+		}
+		wg.Wait()
+		close(releaseSecurity)
+		synctest.Wait()
+		gotMu.Lock()
+		if len(got) != posters*each {
+			t.Errorf("%d security facts delivered, want %d", len(got), posters*each)
+		}
+		for i, n := range got {
+			if n != i {
+				t.Errorf("security fact %d delivered as number %d: %v", n, i, got)
+				break
+			}
+		}
+		gotMu.Unlock()
+		close(releaseOrdinary)
+		synctest.Wait()
+		if !q.Idle() {
+			t.Fatal("queue not idle")
+		}
+	})
 }

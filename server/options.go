@@ -154,9 +154,11 @@ func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = 
 
 // WithHandshakeTimeout bounds the TLS handshake and reading the HTTP
 // request headers when the server listens itself (ListenAndServe, Serve),
-// and the context of the Authenticator and the request's wait for it,
-// whoever listens (DefaultHandshakeTimeout when d is zero or negative: no
-// value makes the wait unbounded).
+// and the context of the Authenticator and the request's wait for it, and
+// the closing handshake with a station that offered no supported
+// subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or
+// negative: no value makes the wait unbounded). A connection that does not
+// become a session is closed within it.
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *options) { o.handshakeTimeout = d }
 }

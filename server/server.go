@@ -262,8 +262,18 @@ func (s *Server) Stations() []*Session {
 // ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others
 // below). A station that offers no supported subprotocol gets a completed
 // handshake without one, and the connection is closed at once (OCPP-J 1.6
-// §3.1.2; 2.x Part 4 §3.2).
+// §3.1.2; 2.x Part 4 §3.2), within WithHandshakeTimeout.
+//
+// Nothing more is read of a request that is refused: the connection is
+// closed once the refusal is written, also when the station announced a
+// request body it does not send.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	upgraded := false
+	defer func() {
+		if !upgraded {
+			answered(w)
+		}
+	}()
 	info := ocpp.ConnInfo{Role: ocpp.CSMS, RemoteAddr: r.RemoteAddr}
 	id, ok := stationID(r.URL)
 	if !ok {
@@ -308,7 +318,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.o.metrics.OnConnectFailed(info, err)
 		log.Warn("connection refused", "error", err)
 		if conn, aerr := transport.Accept(w, r, transport.AcceptOptions{}); aerr == nil {
-			_ = conn.Close(transport.StatusPolicy, "no supported OCPP subprotocol")
+			upgraded = true
+			s.unsupported(conn)
 		}
 		return
 	}
@@ -350,6 +361,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// §3.4); it is used when the station offers it.
 	conn, err := transport.Accept(w, r, transport.AcceptOptions{Subprotocol: v.Subprotocol(), ReadLimit: int64(s.o.maxMessageSize), Compression: true,
 		OriginPatterns: s.o.originPatterns})
+	upgraded = err == nil
 	if err != nil {
 		s.mu.Lock()
 		s.admitted(id)
@@ -449,6 +461,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		inActive = false
 		s.connected(log, sess, &inActive)
 	}
+}
+
+// answered ends the reading of a request that was answered without an
+// upgrade: its refusal asks for the connection to be closed (Connection:
+// close), and net/http would first read up to 256 KiB of the body the
+// station announced, without a deadline.
+func answered(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+}
+
+// unsupported closes conn, of a station that offered no supported
+// subprotocol, with 1008. Its closing handshake ends at
+// WithHandshakeTimeout, or at once at Shutdown or Close, which wait for
+// it.
+func (s *Server) unsupported(conn transport.Conn) {
+	s.enter()
+	defer s.leave()
+	ctx, cancel := context.WithTimeout(s.closeCtx, s.o.handshakeTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, conn.Abort)
+	defer stop()
+	_ = conn.Close(transport.StatusPolicy, "no supported OCPP subprotocol")
 }
 
 // replaces is the place a connection that replaces a session of its
@@ -1055,7 +1089,9 @@ func (s *Server) abandonConnections() {
 
 // Close is Shutdown without the drain: it stops accepting connections,
 // closes every session with status 1001, refuses the requests that wait
-// for the Authenticator and ends the TLS handshakes in progress, and
+// for the Authenticator, ends the TLS handshakes in progress and closes
+// every other connection of ListenAndServe and Serve that is not a
+// session, and
 // returns once the sessions' connections have closed and their reader,
 // writer and pinger have returned: within the bound of the closing
 // handshake (10 s), after which a connection that has not closed is

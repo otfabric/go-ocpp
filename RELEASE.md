@@ -121,22 +121,32 @@ has examples.
   observation does not hold them up; the last 32 places (and 128 KiB) are
   kept for them; and their losses are counted apart
   (`Stats().SecurityObservationsDropped`; the "observations dropped"
-  record says `security=true`). The order between security facts and the
-  other observations is not kept, and a `Metrics` implementation may be
-  called on both goroutines at once (`OnConnectFailed` for a station that
-  reached the `Authenticator`, beside the other callbacks). The reports of a
+  record says `security=true`). The reports of a
   refusal made before the `Authenticator` (no or an invalid identity, a
   foreign Origin, the `Authenticator`'s budget, a failed TLS handshake)
   hold at most an eighth of the queue per source and reason: past it they
   are counted (`Stats().ObservationsCoalesced`), not queued, and a Warn
   record says how many, with the source and reason, once none of them is
-  queued any more. Who notices: a `Metrics` implementation that is not
-  safe for concurrent use (one written for v0.8.x, which called it one
-  call at a time; earlier versions called it concurrently too); a
-  consumer that relied on a decision being observed after the metrics of
-  the same message; a consumer of `OnConnectFailed` that counted every
-  refused request of a flood, which now counts them from
+  queued any more. Who notices: a consumer of `OnConnectFailed` that
+  counted every refused request of a flood, which now counts them from
   `ObservationsCoalesced` and that record.
+- **`Metrics` implementations must be safe for concurrent use.** Before:
+  v0.8.x documented the callbacks as called one at a time (but the
+  client's `OnConnect` and `OnDisconnect`), and stated no concurrency
+  contract. Now: the `ocpp.Metrics` contract says that an implementation
+  must be safe for concurrent use: a callback may run on the security
+  lane (`OnConnectFailed` for a station that reached the `Authenticator`)
+  while another runs on the ordinary one. Who notices: a `Metrics`
+  implementation written for v0.8.x that keeps unsynchronised state
+  (earlier versions called it concurrently too).
+- **Security facts keep their order, not the order with the rest.**
+  Before: one goroutine delivered every observation, in the order it
+  happened. Now: security facts are delivered in the order they were
+  queued, and the other observations in theirs, but the order between
+  the two lanes is not kept: a decision may be observed before, or
+  after, the metrics and frames of the same message. Who notices: a
+  consumer that relied on a decision being observed after the metrics of
+  the same message.
 - **`ObservationsAbandoned` counts a callback once.** Before: each call of
   `Close` or `Shutdown` that found the same callback running counted it
   again. Who notices: a dashboard that summed it across repeated closes.
@@ -188,6 +198,13 @@ scenario results should be re-run against v0.9.0 before its pin moves.
   not an `*http.Transport` is bounded (10 s): the body of the 101 response
   is closed then.
 - An onDisconnect that panics is recovered and logged by the library.
+- A refused request whose announced body never comes no longer keeps its
+  connection open: nothing more of it is read once the refusal is
+  written.
+- The closing handshake with a station that offered no supported
+  subprotocol ends at `WithHandshakeTimeout`, and at once at `Shutdown`
+  or `Close`, which wait for it. Every connection that does not become a
+  session is now closed within `WithHandshakeTimeout`.
 
 ### Added
 
@@ -258,6 +275,20 @@ Each fails at v0.8.1 (run there with stubs for the new `Stats` fields and
   `TestConnectFailed`, `TestLoggerClass`. `internal/transport`:
   `TestDialCloseBounded` gains a case with a transport of its own (does not
   return at v0.8.1).
+- `server`: `TestUnregisteredConnectionsBoundedByHandshakeTimeout` and
+  `TestCloseEndsUnregisteredConnections` (deterministic, `testing/synctest`
+  with in-memory connections and goroutine-stack inspection): connections
+  that never become a session (silent, partial headers, a refused request
+  whose body never comes, waiting for an `Authenticator` that ignores its
+  context, no supported subprotocol with the close not answered, a TLS
+  handshake not started, a completed TLS handshake with no request) are
+  closed at `WithHandshakeTimeout`, or by `Close` without the clock
+  moving, and leave no goroutine of the library behind (at v0.8.1 the
+  refused request, the request waiting for the `Authenticator` and the
+  closing handshake are still open at the handshake timeout).
+  `internal/obsq`: `TestSecurityFactsInAdmissionOrder` (OBS-R03: security
+  facts posted by several goroutines are delivered in admission order,
+  also across a callback that panics or calls `runtime.Goexit`).
 - Unit tests of paths the regression tests do not reach:
   `internal/engine` `TestNotAuthorizedError`, `internal/transport`
   `TestRecordUpgradeDefaultTransport`, `server` `TestTLSReportOverflow`;

@@ -42,11 +42,13 @@ checks that a password used for Basic authentication appears in no log line.
 
 ## Metrics
 
-`WithMetrics(ocpp.Metrics)`. Callbacks are called on a goroutine of the
-client or server that delivers the observations from a bounded queue, in
-the order they happened, one at a time; the security facts among them on
-a goroutine of their own, so a callback may run on both at once (see
-[Delivery](#delivery)); never
+`WithMetrics(ocpp.Metrics)`. **An implementation must be safe for
+concurrent use:** its callbacks may run at the same time on different
+goroutines. Callbacks are called on a goroutine of the client or server
+that delivers the observations from a bounded queue, in the order they
+happened, one at a time; the security facts among them in the order they
+were queued, on a goroutine of their own, beside the others; the order
+between the two is not kept (see [Delivery](#delivery)); never
 on the goroutine where the event happens (a connection's reader, writer,
 pinger or dispatcher, the goroutine of a `Call`, `Send` or `Close`, the
 client's supervisor, the HTTP request of a handshake, the accept loop). The

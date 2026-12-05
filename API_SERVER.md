@@ -284,7 +284,7 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
 | `WithMaxStations(n)` | 10 000 | Simultaneous sessions, lingering ones included (ended, application code still running), and requests waiting for the `Authenticator` (an eighth per source); then HTTP 503. With `WithTLS` on its own listener, also TLS handshakes in progress (an eighth per source); past it the connection is closed. Also the message authorizer's decisions in progress on incoming messages (an eighth per station); past it a message is refused at once (`DecisionTimedOut`) |
 | `WithMaxAfterResponse(n)` | 1024 (`DefaultMaxAfterResponse`) | Functions registered with `ocpp.AfterResponse` running at once, an eighth per station; past it `AfterResponse` returns false and the function does not run |
 | `WithOriginPatterns(p...)` | none | Hosts besides the server's own that a browser's Origin may name |
-| `WithHandshakeTimeout(d)` | 10 s | The wait for the `Authenticator` (the station is refused with 503 then) and its context; the TLS handshake, reading the request headers, and an idle connection that was not upgraded (own listener only) |
+| `WithHandshakeTimeout(d)` | 10 s | The wait for the `Authenticator` (the station is refused with 503 then) and its context; the closing handshake with a station that offered no supported subprotocol; the TLS handshake, reading the request headers, and an idle connection that was not upgraded (own listener only): a connection that does not become a session is closed within it |
 | `WithResponseTimeout(d)` | 30 s | Wait for a station's response |
 | `WithWriteTimeout(d)` | 10 s | Writing one message to a station; then its connection is lost |
 | `WithPingInterval(d)` | off | WebSocket ping to every station every `d`; no pong within `d` loses the connection. A ping is not counted while reading waits for room in the station's incoming queue (16 messages behind a slow handler or the rate limit; reading does not wait while a CALL of the server awaits its answer) |
@@ -338,8 +338,9 @@ var ErrStationLimit error     // WithMaxStations: HTTP 503
   `ListenAndServe` and `Serve` then return `ocpp.ErrClosed`.
 - `Close` closes without draining: frames still queued or being written
   are dropped, the requests waiting for the `Authenticator` are refused
-  (503) and the TLS handshakes in progress ended, and it returns once the
-  sessions' connections have closed, within the bound of the closing
+  (503), the TLS handshakes in progress ended, and every other connection
+  that is not a session closed (with `ListenAndServe` and `Serve`), and it
+  returns once the sessions' connections have closed, within the bound of the closing
   handshake (10 s); a connection that has not closed by then is counted
   (`Stats().ConnectionsAbandoned`). It does not wait for a handler still
   running (counted, `Stats().HandlersAbandoned`; each session's `Done`

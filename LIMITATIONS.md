@@ -50,11 +50,12 @@ application can bound it itself.
   still closing or whose application code still runs (`Stats().Lingering`).
   A connection refused after the WebSocket upgrade because it offered no
   supported subprotocol is not counted: a peer that does not answer the
-  close frame holds it for at most the closing-handshake bound (10 s), so
-  the number of open connections can exceed `WithMaxStations` by what
-  arrives in that time. These connections are also not waited for by
-  `Shutdown`. Rate-limit connection attempts in front of the
-  server (a reverse proxy, or a listener wrapper) when that matters.
+  close frame holds it for at most `WithHandshakeTimeout` (and the
+  closing-handshake bound, 10 s), so the number of open connections can
+  exceed `WithMaxStations` by what arrives in that time. `Shutdown` and
+  `Close` end these connections at once. Rate-limit connection attempts in
+  front of the server (a reverse proxy, or a listener wrapper) when that
+  matters.
 - **No length bound on an OCPP 1.6 identity.** For 2.x the server refuses an
   identity that is not an identifierString of at most 48 characters (Part 4
   §3.1.1). For 1.6 it applies no bound of its own: the request line is

@@ -213,7 +213,7 @@ WithHandlerInterceptor wraps the handling of every CALL from a station.
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator and the request's wait for it, whoever listens (DefaultHandshakeTimeout when d is zero or negative: no value makes the wait unbounded).
+WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator and the request's wait for it, and the closing handshake with a station that offered no supported subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or negative: no value makes the wait unbounded). A connection that does not become a session is closed within it.
 
 #### func WithIncomingRateLimit
 
@@ -487,7 +487,7 @@ New returns a Server.
 func (s *Server) Close() error
 ```
 
-Close is Shutdown without the drain: it stops accepting connections, closes every session with status 1001, refuses the requests that wait for the Authenticator and ends the TLS handshakes in progress, and returns once the sessions' connections have closed and their reader, writer and pinger have returned: within the bound of the closing handshake (10 s), after which a connection that has not closed is counted (Stats.ConnectionsAbandoned). Frames still queued are dropped. It does not wait for application code: a handler still running is counted (Stats.HandlersAbandoned); each call of onConnect or onDisconnect that runs when it returns is counted as abandoned (Stats.SessionHandlersAbandoned), the call Close is made from and the onDisconnect calls of the sessions it closed included. Each session's Done says when its dispatcher has returned too. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned), once; those of what happens afterwards are delivered.
+Close is Shutdown without the drain: it stops accepting connections, closes every session with status 1001, refuses the requests that wait for the Authenticator, ends the TLS handshakes in progress and closes every other connection of ListenAndServe and Serve that is not a session, and returns once the sessions' connections have closed and their reader, writer and pinger have returned: within the bound of the closing handshake (10 s), after which a connection that has not closed is counted (Stats.ConnectionsAbandoned). Frames still queued are dropped. It does not wait for application code: a handler still running is counted (Stats.HandlersAbandoned); each call of onConnect or onDisconnect that runs when it returns is counted as abandoned (Stats.SessionHandlersAbandoned), the call Close is made from and the onDisconnect calls of the sessions it closed included. Each session's Done says when its dispatcher has returned too. Close does not wait for the observations either: those still queued when it returns are dropped and counted (Stats.ObservationsDropped), and a callback that runs is counted as abandoned (Stats.ObservationsAbandoned), once; those of what happens afterwards are delivered.
 
 Close is safe to call more than once and from multiple goroutines: every call returns nil.
 
@@ -513,7 +513,9 @@ Serve serves stations on ln until Shutdown or Close, after which it returns ocpp
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 ```
 
-ServeHTTP accepts one station's WebSocket connection and serves it until it ends. Before the upgrade it authenticates and applies the limits; a refusal is an HTTP error response, reported to Metrics.OnConnectFailed with an error that says why (ErrInvalidIdentity, ErrOriginRefused, ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others below). A station that offers no supported subprotocol gets a completed handshake without one, and the connection is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2).
+ServeHTTP accepts one station's WebSocket connection and serves it until it ends. Before the upgrade it authenticates and applies the limits; a refusal is an HTTP error response, reported to Metrics.OnConnectFailed with an error that says why (ErrInvalidIdentity, ErrOriginRefused, ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others below). A station that offers no supported subprotocol gets a completed handshake without one, and the connection is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2), within WithHandshakeTimeout.
+
+Nothing more is read of a request that is refused: the connection is closed once the refusal is written, also when the station announced a request body it does not send.
 
 #### func (Server) Shutdown
 
