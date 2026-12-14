@@ -899,3 +899,67 @@ func TestSendWaitingForRateLimitDelivered(t *testing.T) {
 		t.Fatalf("%d of 3 SENDs delivered", n)
 	}
 }
+
+// syncLog is a log buffer for several goroutines.
+type syncLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *syncLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// The debug messages of the request path, built only when the logger records
+// debug (debugOn), are written when it does.
+func TestRequestPathDebugMessages(t *testing.T) {
+	checkNoLeak(t)
+	var out syncLog
+	debug := func(c *Config) {
+		c.Logger = slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	a, b := transport.Pipe(ocpp.V21.Subprotocol())
+	sc := &sendCounter{}
+	st := newEndpoint(a, ocpp.V21, ocpp.ChargingStation, sc, debug)
+	cs := newEndpoint(b, ocpp.V21, ocpp.CSMS, ocpp.DispatcherFunc(func(_ context.Context, _ ocpp.Peer, action string, _ json.RawMessage) (json.RawMessage, error) {
+		if action == "Authorize" {
+			return nil, ocpp.NewCallError(ocpp.GenericError, "no")
+		}
+		return json.RawMessage(`{"currentTime":"2026-01-01T00:00:00Z"}`), nil
+	}), debug)
+	t.Cleanup(func() { _ = st.Close(); _ = cs.Close() })
+	ctx := context.Background()
+	if err := st.Call(ctx, "Heartbeat", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Call(ctx, "Authorize", nil, nil); err == nil {
+		t.Fatal("Authorize: want a CALLERROR")
+	}
+	if err := cs.Send(ctx, "NotifyWebPaymentStarted", json.RawMessage(`{"evseId":1,"timeout":60}`)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for sc.n.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the SEND was not handled")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, want := range []string{`msg="call done"`, `msg="call handled"`, `msg="call failed"`, `msg="SEND queued"`, `msg="SEND handled"`} {
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(out.String(), want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s in the debug log:\n%s", want, out.String())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}

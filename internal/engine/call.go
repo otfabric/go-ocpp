@@ -76,10 +76,14 @@ func (e *Endpoint) Call(ctx context.Context, action string, req, resp any) error
 func (e *Endpoint) callDone(info ocpp.CallInfo, d time.Duration, err error) {
 	e.cfg.Metrics.OnCallDone(e.cfg.Info, info.Action, d, err)
 	if err != nil {
-		e.log.Debug("call failed", "action", info.Action, "message_id", info.MessageID, "direction", "outgoing", "duration", d, "error", err)
+		if e.debugOn() {
+			e.log.Debug("call failed", "action", info.Action, "message_id", info.MessageID, "direction", "outgoing", "duration", d, "error", err)
+		}
 		return
 	}
-	e.log.Debug("call done", "action", info.Action, "message_id", info.MessageID, "direction", "outgoing", "duration", d)
+	if e.debugOn() {
+		e.log.Debug("call done", "action", info.Action, "message_id", info.MessageID, "direction", "outgoing", "duration", d)
+	}
 }
 
 // refuseResult answers a CALLRESULT that cannot be processed with a
@@ -142,7 +146,9 @@ func (e *Endpoint) Send(ctx context.Context, action string, req any) (err error)
 		e.unwritten.Add(1)
 		select {
 		case e.sends <- frame:
-			e.log.Debug("SEND queued", "action", action, "message_id", info.MessageID, "direction", "outgoing")
+			if e.debugOn() {
+				e.log.Debug("SEND queued", "action", action, "message_id", info.MessageID, "direction", "outgoing")
+			}
 			return nil
 		case <-ctx.Done():
 			e.unwritten.Add(-1)

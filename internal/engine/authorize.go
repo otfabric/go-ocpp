@@ -186,7 +186,9 @@ func (e *Endpoint) securityContext() context.Context {
 // observeDecision reports a decision to the decision observer and the log.
 func (e *Endpoint) observeDecision(req ocpp.MessageRequest, outcome ocpp.DecisionOutcome, err error, d time.Duration) {
 	if outcome == ocpp.DecisionAllowed {
-		e.log.Debug("message allowed", "action", req.Action, "message_id", req.MessageID, "direction", req.Direction.String())
+		if e.debugOn() {
+			e.log.Debug("message allowed", "action", req.Action, "message_id", req.MessageID, "direction", req.Direction.String())
+		}
 	} else {
 		// A refusal is a security fact: its record is logged with the
 		// context the owner marks those with (Config.SecurityContext).

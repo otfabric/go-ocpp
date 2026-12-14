@@ -533,3 +533,8 @@ func NewUUID() string {
 	hex.Encode(s[24:36], b[10:16])
 	return string(s[:])
 }
+
+// debugOn reports whether the logger records debug messages. A debug message
+// of the request path is built only when it does: its arguments allocate
+// even when the handler discards them (OBS-R02, cheap when unset).
+func (e *Endpoint) debugOn() bool { return e.log.Enabled(context.Background(), slog.LevelDebug) }

@@ -35,19 +35,22 @@ func (allocDispatcher) DispatchSend(context.Context, ocpp.Peer, string, json.Raw
 // observer (OBS-R02 of otfabric/engineering policy 1.7, "cheap when
 // unset"). The path is the dispatcher's, from a decoded incoming CALL to
 // its CALLRESULT queued for the writer, and from a decoded SEND to its
-// handler's return. The budgets are the counts of v0.5.0, the release
-// before the message authorizer, the decision observer and the recovered
-// observations were added, measured on darwin/arm64 with the Go versions
-// below (CI measures them again on linux/amd64): adding them changed no
-// count. A change that makes the unset path allocate more fails here; one
+// handler's return. The budgets are the counts of v0.9.1, in
+// which the debug messages of the request path are built only when the
+// logger records them: before, their arguments cost 3 allocations a CALL
+// and 2.5 a SEND with the logger discarding them, and AllocsPerRun rounded
+// the SEND's 3.5 to 3 on some platforms and 4 on linux/386. They are
+// measured with the Go versions and on the platforms of the table, which
+// CI runs again (linux/amd64, and linux/386 in the hardening workflow).
+// A change that makes the unset path allocate more fails here; one
 // that makes it allocate less lowers the budget. A Go version not in the
 // table is held to the highest budget.
 //
 // The race detector changes allocation counts, so this file is built
 // without it ("make test" runs with it; "make test-min" without).
 var allocBudgets = map[string]struct{ call, send float64 }{
-	"go1.26": {call: 10, send: 3}, // go1.26.0
-	"go1.27": {call: 12, send: 3}, // go1.27.4
+	"go1.26": {call: 7, send: 1}, // go1.26.0: linux/amd64, linux/386
+	"go1.27": {call: 9, send: 1}, // go1.27.5: darwin/arm64, linux/amd64, linux/386
 }
 
 func allocBudget(send bool) float64 {
