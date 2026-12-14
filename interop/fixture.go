@@ -27,6 +27,7 @@ import (
 // what the image serves.
 type fixture struct {
 	version  ocpp.Version
+	name     string // baseline, full
 	Stations []struct {
 		ID       string `json:"id"`
 		Password string `json:"password"`
@@ -68,20 +69,78 @@ var fixtures sync.Map // image + version -> *fixture
 
 func (a adapter) fixture(t testing.TB, v ocpp.Version) *fixture {
 	t.Helper()
-	key := a.image + " " + v.String()
-	if f, ok := fixtures.Load(key); ok {
-		return f.(*fixture)
-	}
-	out, stderr, err := docker("run", "--rm", a.image, "print-fixture", "--version", v.String())
+	f, err := a.loadFixture(v, "baseline")
 	if err != nil {
-		t.Fatalf("print-fixture of %s: %v\n%s", a.image, err, stderr)
+		t.Fatal(err)
 	}
-	f := &fixture{version: v}
+	return f
+}
+
+// fixtureNames are the fixtures the exchange tests run, each on a
+// connection of its own: the baseline; full, which has every optional field
+// of the OCA schemas in every sample and fixed answer; and enums-0 to
+// enums-10, which together have every value of every enumeration (5 of them
+// for OCPP 1.6, 10 for 2.0.1, 11 for 2.1; ocpp-interop docs/FIXTURES.md). A
+// version without one skips it.
+var fixtureNames = append([]string{"baseline", "full"}, enumFixtures(11)...)
+
+func enumFixtures(n int) []string {
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("enums-%d", i)
+	}
+	return names
+}
+
+// namedFixture returns the fixture name of version v, read from the image.
+// An image without it (one released before the full fixtures) skips the test.
+func (a adapter) namedFixture(t testing.TB, v ocpp.Version, name string) *fixture {
+	t.Helper()
+	f, err := a.loadFixture(v, name)
+	if err != nil {
+		if name != "baseline" {
+			t.Skipf("%s has no fixture %s for OCPP %s: %v", a.image, name, v, err)
+		}
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (a adapter) loadFixture(v ocpp.Version, name string) (*fixture, error) {
+	key := a.image + " " + v.String() + " " + name
+	if f, ok := fixtures.Load(key); ok {
+		return f.(*fixture), nil
+	}
+	out, stderr, err := docker("run", "--rm", a.image, "print-fixture", "--version", v.String(), name)
+	if err != nil {
+		return nil, fmt.Errorf("print-fixture %s of %s: %v\n%s", name, a.image, err, stderr)
+	}
+	f := &fixture{version: v, name: name}
 	if err := json.Unmarshal([]byte(out), f); err != nil {
-		t.Fatalf("fixture of %s: %v", a.image, err)
+		return nil, fmt.Errorf("fixture %s of %s: %v", name, a.image, err)
 	}
 	fixtures.Store(key, f)
-	return f
+	return f, nil
+}
+
+// flags are the flags that make a reference load f: none for the baseline,
+// which it loads by default, otherwise the path of f in the image.
+func (f *fixture) flags() []string {
+	if f.name == "baseline" {
+		return nil
+	}
+	dir := map[ocpp.Version]string{ocpp.V16: "v16", ocpp.V201: "v201", ocpp.V21: "v21"}[f.version]
+	return []string{"--fixture", "/fixtures/" + dir + "/" + f.name + "/fixture.json"}
+}
+
+// testName is the name of the test of a and v with fixture name: the
+// baseline's is "<adapter>/<version>", as before the full fixtures, so that
+// the names of known issues and of the compatibility report do not change.
+func testName(a adapter, v ocpp.Version, name string) string {
+	if name == "baseline" {
+		return a.name + "/" + v.String()
+	}
+	return a.name + "/" + v.String() + "/" + name
 }
 
 func (f *fixture) station() (id, password string) { return f.Stations[0].ID, f.Stations[0].Password }

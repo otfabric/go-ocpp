@@ -59,88 +59,90 @@ func waitSession(t *testing.T, srv *server.Server, id string) *server.Session {
 func TestReferenceStationAgainstCSMS(t *testing.T) {
 	for _, a := range adapters(t) {
 		for _, v := range versions {
-			t.Run(a.name+"/"+v.String(), func(t *testing.T) {
-				refCaps := a.role(t, v, "client")
-				f := a.fixture(t, v)
-				id, _ := f.station()
-				d := newDispatcher(f, f.Answers.CSMS, v)
-				auth, flags := stationAuth(t, a, v, f)
-				srv, port := newCSMS(t, server.WithHandler(v, d), auth)
-				ref := startStation(t, a, v, port, flags...)
-				sess := waitSession(t, srv, id)
-				if sess.Version() != v {
-					t.Fatalf("negotiated %v", sess.Version())
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				defer cancel()
+			for _, fxName := range fixtureNames {
+				t.Run(testName(a, v, fxName), func(t *testing.T) {
+					refCaps := a.role(t, v, "client")
+					f := a.namedFixture(t, v, fxName)
+					id, _ := f.station()
+					d := newDispatcher(f, f.Answers.CSMS, v)
+					auth, flags := stationAuth(t, a, v, f)
+					srv, port := newCSMS(t, server.WithHandler(v, d), auth)
+					ref := startStation(t, a, v, port, append(flags, f.flags()...)...)
+					sess := waitSession(t, srv, id)
+					if sess.Version() != v {
+						t.Fatalf("negotiated %v", sess.Version())
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+					defer cancel()
 
-				t.Run("from-station", func(t *testing.T) {
-					for _, name := range f.samplesFrom("station") {
-						s := f.Samples[name]
-						t.Run(name, func(t *testing.T) {
-							a.skipKnownIssue(t, v, name)
-							if !slices.Contains(refCaps.Sends, s.Action) {
-								t.Skipf("%s does not declare sending %s", a.name, s.Action)
-							}
-							if isSend(v, s.Action) {
-								// Contract 0.6: the reference sends it as a SEND.
+					t.Run("from-station", func(t *testing.T) {
+						for _, name := range f.samplesFrom("station") {
+							s := f.Samples[name]
+							t.Run(name, func(t *testing.T) {
+								a.skipKnownIssue(t, v, name)
+								if !slices.Contains(refCaps.Sends, s.Action) {
+									t.Skipf("%s does not declare sending %s", a.name, s.Action)
+								}
+								if isSend(v, s.Action) {
+									// Contract 0.6: the reference sends it as a SEND.
+									r := ref.call(t, "", s.Action, s.Payload)
+									checkRefSend(t, d, s, r)
+									return
+								}
 								r := ref.call(t, "", s.Action, s.Payload)
-								checkRefSend(t, d, s, r)
-								return
-							}
-							r := ref.call(t, "", s.Action, s.Payload)
-							checkRefCall(t, f, s, r)
-							checkReceived(t, d, s)
-						})
-					}
-				})
+								checkRefCall(t, f, s, r)
+								checkReceived(t, d, s)
+							})
+						}
+					})
 
-				t.Run("from-csms", func(t *testing.T) {
-					for _, name := range f.samplesFrom("csms") {
-						s := f.Samples[name]
-						t.Run(name, func(t *testing.T) {
-							a.skipKnownIssue(t, v, name)
-							if isSend(v, s.Action) {
-								if !a.caps(t).Versions[v.String()].Features.Send {
-									t.Skipf("%s does not declare receiving SEND messages", a.name)
+					t.Run("from-csms", func(t *testing.T) {
+						for _, name := range f.samplesFrom("csms") {
+							s := f.Samples[name]
+							t.Run(name, func(t *testing.T) {
+								a.skipKnownIssue(t, v, name)
+								if isSend(v, s.Action) {
+									if !a.caps(t).Versions[v.String()].Features.Send {
+										t.Skipf("%s does not declare receiving SEND messages", a.name)
+									}
+									if err := sess.Send(ctx, s.Action, s.Payload); err != nil {
+										t.Fatalf("SEND %s: %v", s.Action, err)
+									}
+									if !ref.waitEvent("send-received", 1, 10*time.Second) {
+										t.Fatalf("%s reported no send-received event for the SEND", a.name)
+									}
+									return
 								}
-								if err := sess.Send(ctx, s.Action, s.Payload); err != nil {
-									t.Fatalf("SEND %s: %v", s.Action, err)
+								var resp json.RawMessage
+								err := sess.Call(ctx, s.Action, s.Payload, &resp)
+								if !slices.Contains(refCaps.Handles, s.Action) {
+									checkUndeclaredGoCall(t, a, f, s, resp, err)
+									return
 								}
-								if !ref.waitEvent("send-received", 1, 10*time.Second) {
-									t.Fatalf("%s reported no send-received event for the SEND", a.name)
-								}
-								return
-							}
-							var resp json.RawMessage
-							err := sess.Call(ctx, s.Action, s.Payload, &resp)
-							if !slices.Contains(refCaps.Handles, s.Action) {
-								checkUndeclaredGoCall(t, a, f, s, resp, err)
-								return
-							}
-							checkGoCall(t, f, s, resp, err)
-						})
-					}
-				})
+								checkGoCall(t, f, s, resp, err)
+							})
+						}
+					})
 
-				t.Run("unknown-action", func(t *testing.T) {
-					a.skipKnownIssue(t, v, "unknown-action")
-					err := sess.Call(ctx, "NoSuchAction", nil, nil)
-					var ce *ocpp.CallError
-					if !errors.As(err, &ce) || !noAnswerCodes[ce.Code] {
-						t.Fatalf("want CALLERROR NotImplemented or NotSupported, got %v", err)
-					}
-				})
+					t.Run("unknown-action", func(t *testing.T) {
+						a.skipKnownIssue(t, v, "unknown-action")
+						err := sess.Call(ctx, "NoSuchAction", nil, nil)
+						var ce *ocpp.CallError
+						if !errors.As(err, &ce) || !noAnswerCodes[ce.Code] {
+							t.Fatalf("want CALLERROR NotImplemented or NotSupported, got %v", err)
+						}
+					})
 
-				t.Run("close", func(t *testing.T) {
-					ref.stop(t)
-					select {
-					case <-sess.Done():
-					case <-time.After(15 * time.Second):
-						t.Fatal("the session did not end when the station closed")
-					}
+					t.Run("close", func(t *testing.T) {
+						ref.stop(t)
+						select {
+						case <-sess.Done():
+						case <-time.After(15 * time.Second):
+							t.Fatal("the session did not end when the station closed")
+						}
+					})
 				})
-			})
+			}
 		}
 	}
 }
