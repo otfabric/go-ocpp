@@ -101,6 +101,13 @@ const (
   handshake is then the application's: `WithMaxStations` and
   `WithHandshakeTimeout` do not bound it, nor the callbacks of the
   application's `tls.Config`.
+- The cipher suites are the `tls.Config`'s. OCPP 2.0.1 and 2.1 require a
+  CSMS to support `TLS_RSA_WITH_AES_128_GCM_SHA256` and
+  `TLS_RSA_WITH_AES_256_GCM_SHA384` beside the two ECDHE-ECDSA AES-GCM
+  suites (A00.FR.318, as the OCA *Security Operations Guide* v1.0
+  reproduces it), and Go has left the `TLS_RSA` suites out of its default
+  list since Go 1.22: a CSMS that must offer them names them in
+  `CipherSuites`. TLS 1.3 suites are not configurable.
 - `ListenAndServe` and `Serve` run their own `http.Server` with TLS
   (`WithTLS`, at least TLS 1.2) and the handshake timeout as
   `ReadHeaderTimeout` and `IdleTimeout`; they log `listening`. With
