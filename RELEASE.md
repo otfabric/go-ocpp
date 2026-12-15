@@ -5,6 +5,61 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
+## v0.9.1
+
+**Date:** 2026-12-15
+**Previous release:** v0.9.0
+
+## Summary
+
+A patch release. The debug messages of the request path are built only
+when the logger records them: the Hardening workflow's 32-bit job failed
+the allocation budget of a SEND, which these messages pushed over on
+linux/386. The policy pin moves to otfabric/engineering policy 1.11 and
+the interop suite to the ocpp-interop v0.10.4 images; it also exchanges
+the `full` and `enums` fixtures of ocpp-interop. No API changes; no
+dependency changes.
+
+## Changes
+
+### Fixed
+
+- `internal/engine`: the request path's debug messages are guarded by the
+  logger's level, so a CALL and a SEND allocate nothing for them when debug
+  is off (OBS-R02). The allocation budgets fall to 7/1 (go1.26) and 9/1
+  (go1.27), measured on linux/amd64, linux/386 and darwin/arm64.
+
+### Changed
+
+- Engineering policy 1.11 (`.otfabric/policy.yaml`); the shared workflows
+  move to otfabric/.github v3.10.0. OBS-R03, new in 1.11, has been met
+  since v0.9.0.
+- Interop: pinned to the otfabric/ocpp-interop v0.10.4 images by digest
+  (was v0.10.0); their upstreams are those of v0.10.0.
+
+### Tests
+
+- `TestRequestPathDebugMessages`: the debug messages are still written at
+  debug.
+- The goroutine-leak check of the server's unregistered-connection tests
+  ignores the runtime's cleanup and finalizer goroutines.
+- Interop: the exchange tests run every fixture of ocpp-interop (`full`,
+  every optional field; `enums-*`, every enumeration value) besides the
+  baseline; an image without one skips it.
+
+### Documentation
+
+- API_SERVER.md: the TLS_RSA AES-GCM suites that OCPP 2.x requires of a
+  CSMS (A00.FR.318) are not in Go's default list since Go 1.22; a CSMS
+  that must offer them names them in `CipherSuites`.
+
+## Verification
+
+- `make check`; the Hardening workflow's 32-bit job.
+- Interop against the ocpp-interop v0.10.4 images (CI).
+
+---
+
 ## v0.9.0
 
 **Date:** 2026-12-05
