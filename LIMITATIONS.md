@@ -22,7 +22,7 @@ status is in [COMPATIBILITY.md](COMPATIBILITY.md) and
   or fall back along NetworkConfigurationPriority: the application creates a
   new `Client` (planned, FEATURES.md, item 5).
 - No Local Controller role (planned, FEATURES.md, item 11). ocpp-interop
-  v0.10.0 has one reference Local Controller (ocpp-kit's) to test against.
+  v0.10.4 has one reference Local Controller (ocpp-kit's) to test against.
 - Validation cannot be exempted per peer: an application that must accept a
   station that does not conform handles that action with a raw dispatcher.
 - Operating a certificate store is left to the application: OCPP-level

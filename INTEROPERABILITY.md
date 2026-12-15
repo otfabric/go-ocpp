@@ -27,7 +27,7 @@ Both are required. In each, CALLs are sent from both ends of the connection.
 
 ## Status
 
-Qualified against **otfabric/ocpp-interop v0.10.0** (contract 0.8), pinned
+Qualified against **otfabric/ocpp-interop v0.10.4** (contract 0.8), pinned
 by digest in `interop/harness.go`, the Makefile and
 `.github/workflows/interop.yml`:
 
