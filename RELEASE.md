@@ -47,6 +47,9 @@ dependency changes.
   the reported connect failures, not that it is the last: the refusals of
   the waiting handshakes at their deadline are reported on their own
   goroutines and came after it once on the 32-bit job.
+- `TestPostBoundedInBytes` holds the security lane as well as the ordinary
+  one: that lane could deliver the first security fact, and free its
+  bytes, before the second was posted (seen on windows-latest).
 - Interop: the exchange tests run every fixture of ocpp-interop (`full`,
   every optional field; `enums-*`, every enumeration value) besides the
   baseline; an image without one skips it.
