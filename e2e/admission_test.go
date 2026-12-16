@@ -125,9 +125,17 @@ func TestAuthenticatorBudget(t *testing.T) {
 	if asked.Load() != n {
 		t.Fatal("the Authenticator was asked with its budget taken")
 	}
+	// Only NEXT is over the limit. The refusals of W1-W3 at their deadline
+	// are reported on their own goroutines and may come after it, so the
+	// order is not asserted: exactly one ErrStationLimit is.
 	eventually(t, "OnConnectFailed with ErrStationLimit", func() bool {
-		failed := obs.snapshot().failed
-		return len(failed) > 0 && errors.Is(failed[len(failed)-1], server.ErrStationLimit)
+		n := 0
+		for _, err := range obs.snapshot().failed {
+			if errors.Is(err, server.ErrStationLimit) {
+				n++
+			}
+		}
+		return n == 1
 	})
 
 	// The admitted session is served meanwhile.

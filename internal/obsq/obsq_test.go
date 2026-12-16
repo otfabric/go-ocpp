@@ -83,6 +83,11 @@ func TestPostBoundedInBytes(t *testing.T) {
 	entered := make(chan struct{})
 	q.Post("block", 0, func() { close(entered); <-release })
 	<-entered
+	// The security lane delivers on its own: held too, or it takes the
+	// first security fact (and its bytes) before the second is posted.
+	securityEntered := make(chan struct{})
+	q.PostAs(Security(), "block", 0, func() { close(securityEntered); <-release })
+	<-securityEntered
 	if !q.Post("big", MaxBytes-ReservedBytes-2*itemSize, func() {}) {
 		t.Fatal("Post within MaxBytes - ReservedBytes refused")
 	}
