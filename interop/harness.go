@@ -26,7 +26,7 @@ import (
 )
 
 // The reference images this version of go-ocpp is qualified against:
-// otfabric/ocpp-interop v0.10.0 (The Mobility House ocpp 2.1.0, ChargeTimeEU
+// otfabric/ocpp-interop v0.10.4 (The Mobility House ocpp 2.1.0, ChargeTimeEU
 // Java-OCA-OCPP v2.0, lorenzodonini/ocpp-go v0.19.0: OCPP 1.6J and 2.0.1 in
 // all three, 2.1 in The Mobility House; EVerest libocpp of everest-core
 // 2026.02.2, a station for 1.6J, 2.0.1 and 2.1; CitrineOS core v2.1.0, a
@@ -37,15 +37,15 @@ import (
 // means changing these constants; the Makefile and
 // .github/workflows/interop.yml follow.
 const (
-	interopRelease            = "v0.10.0"
-	defaultMobilityHouseImage = "ghcr.io/otfabric/ocpp-interop-mobilityhouse@sha256:347b228ffa4b88f6bad36c8c170e3f13b95489f29455a2c28ca8c1e760b26b97"
-	defaultChargeTimeImage    = "ghcr.io/otfabric/ocpp-interop-chargetime@sha256:a455edea1b1f6b7cabcbe60dce7caead9d44aef63ef4f1c7c1b73077cf3d10e9"
-	defaultLorenzodoniniImage = "ghcr.io/otfabric/ocpp-interop-lorenzodonini@sha256:902cea48e055575420eb3537f4ad823adb067664896158f8d5d6f71a23b62afc"
-	defaultEverestImage       = "ghcr.io/otfabric/ocpp-interop-everest@sha256:e56ec2d4033e7ede137c8801861ec7f3c84eb7f83f8ccb5e3cc29324005b9f7c"
-	defaultCitrineOSImage     = "ghcr.io/otfabric/ocpp-interop-citrineos@sha256:c0da2ffe666b0f1926d44ff35fc06036503e4f76d6b817d319a0c97dd7dd32e5"
-	defaultCBSigmaImage       = "ghcr.io/otfabric/ocpp-interop-cbsigma@sha256:57b20270aec341de671cfda609b22e46b71914870b22b12357aada321fc45297"
-	defaultOcppKitImage       = "ghcr.io/otfabric/ocpp-interop-ocppkit@sha256:1c51e474386fdfc7a47c00edbc91243f4cc6ef0a9d0c4d9ebb3b0f8dc99f5ef7"
-	defaultSeanleeImage       = "ghcr.io/otfabric/ocpp-interop-seanlee@sha256:bab883c4f4f43592c0d78f2b7ab1a2195c8d16a23aacb9afa4fe3b4f388d7e3a"
+	interopRelease            = "v0.10.4"
+	defaultMobilityHouseImage = "ghcr.io/otfabric/ocpp-interop-mobilityhouse@sha256:f89bf1c7e2773b19f77bb77fcbc3f435915907fcbae0f87a144b995b1d098c26"
+	defaultChargeTimeImage    = "ghcr.io/otfabric/ocpp-interop-chargetime@sha256:9932d26024597b4443294881a1606efac79ab4ba340c9896e71f14709e16aae8"
+	defaultLorenzodoniniImage = "ghcr.io/otfabric/ocpp-interop-lorenzodonini@sha256:2a50748d3a596bffa305ff03cc634a9bd15af7fcd7bc6958bd3d606639b62231"
+	defaultEverestImage       = "ghcr.io/otfabric/ocpp-interop-everest@sha256:c4b3eaeae30026e9ee2ae15df81f43aef9f45afab7abcea7a2d9e97e0c6f2bb2"
+	defaultCitrineOSImage     = "ghcr.io/otfabric/ocpp-interop-citrineos@sha256:9cc7657797412eafb78eb04747d8ac452fd2e1c042c78eb4504cbb60ab82b1e9"
+	defaultCBSigmaImage       = "ghcr.io/otfabric/ocpp-interop-cbsigma@sha256:e10a2a792aeb2ef5f8931ddcb36e6c123024a053f2c515eed33b35845a96dbab"
+	defaultOcppKitImage       = "ghcr.io/otfabric/ocpp-interop-ocppkit@sha256:df733ecea062715f4f80917df62391d0d971e5871d4de08e46317b37d3a48b53"
+	defaultSeanleeImage       = "ghcr.io/otfabric/ocpp-interop-seanlee@sha256:04562cd3be3539658dd089c4b4aab29825b807c050c1b9dc23d77d59a605a3bc"
 )
 
 // adapter is one reference implementation: a container image that follows

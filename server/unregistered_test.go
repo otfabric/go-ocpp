@@ -134,6 +134,12 @@ func libraryGoroutines() []string {
 			strings.Contains(g, "server.(*pipeListener).open") {
 			continue
 		}
+		// The runtime's own goroutines that run cleanups and finalizers, such
+		// as crypto/tls's certificate cache evicting an entry, are not the
+		// library's.
+		if strings.Contains(g, "runtime.runCleanups(") || strings.Contains(g, "runtime.runfinq(") {
+			continue
+		}
 		if strings.Contains(g, "go-ocpp/server.") || strings.Contains(g, "go-ocpp/internal/") || strings.Contains(g, "net/http.") ||
 			strings.Contains(g, "crypto/tls.") {
 			out = append(out, g)

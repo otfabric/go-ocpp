@@ -431,7 +431,9 @@ func (e *Endpoint) handleSend(ctx context.Context, f ocppj.Frame) {
 			e.log.Warn("SEND not processed", "action", f.Action, "message_id", f.ID, "error", err)
 			return
 		}
-		e.log.Debug("SEND handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+		if e.debugOn() {
+			e.log.Debug("SEND handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+		}
 	}()
 	if err = e.authorizeIncoming(ctx, info, f); err != nil {
 		returned = true
@@ -528,7 +530,9 @@ func (e *Endpoint) answer(f ocppj.Frame, start time.Time, result json.RawMessage
 	}
 	e.cfg.Metrics.OnCallHandled(e.cfg.Info, f.Action, time.Since(start), err)
 	if err == nil {
-		e.log.Debug("call handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+		if e.debugOn() {
+			e.log.Debug("call handled", "action", f.Action, "message_id", f.ID, "direction", "incoming", "duration", time.Since(start))
+		}
 		e.sendResult(ocppj.Frame{Type: ocppj.CallResult, ID: f.ID, Payload: result})
 		return
 	}
