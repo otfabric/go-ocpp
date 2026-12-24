@@ -35,7 +35,7 @@ func (allocDispatcher) DispatchSend(context.Context, ocpp.Peer, string, json.Raw
 // observer (OBS-R02 of otfabric/engineering policy 1.7, "cheap when
 // unset"). The path is the dispatcher's, from a decoded incoming CALL to
 // its CALLRESULT queued for the writer, and from a decoded SEND to its
-// handler's return. The budgets are the counts of v0.9.1, in
+// handler's return. The budgets are the counts of v0.10.0, in
 // which the debug messages of the request path are built only when the
 // logger records them: before, their arguments cost 3 allocations a CALL
 // and 2.5 a SEND with the logger discarding them, and AllocsPerRun rounded

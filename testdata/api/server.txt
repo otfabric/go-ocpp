@@ -1,4 +1,8 @@
+const DeadPeerBound = DefaultKeepAliveIdle + DefaultKeepAliveCount*DefaultKeepAliveInterval
 const DefaultHandshakeTimeout = 10 * time.Second
+const DefaultKeepAliveCount = 3
+const DefaultKeepAliveIdle = 15 * time.Second
+const DefaultKeepAliveInterval = 5 * time.Second
 const DefaultMaxAfterResponse = 1024
 const DefaultMaxMessageSize = 64 << 10
 const DefaultMaxQueuedCalls = 64
@@ -6,6 +10,7 @@ const DefaultMaxStations = 10000
 const DefaultResponseTimeout = 30 * time.Second
 const RejectNew
 const ReplaceExisting ReplacePolicy = iota
+const ReplacedDrain = 2 * time.Second
 func (Secret) GoString() string
 func (Secret) LogValue() slog.Value
 func (Secret) MarshalJSON() ([]byte, error)
@@ -18,6 +23,7 @@ func (s *Server) Close() error
 func (s *Server) ListenAndServe(addr string) error
 func (s *Server) Serve(ln net.Listener) error
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
+func (s *Server) ServeWith(hs *http.Server, ln net.Listener) error
 func (s *Server) Shutdown(ctx context.Context) error
 func (s *Server) Station(id string) (*Session, bool)
 func (s *Server) Stations() []*Session
@@ -55,6 +61,7 @@ func WithMaxBadMessages(n int) Option
 func WithMaxMessageSize(n int) Option
 func WithMaxQueuedCalls(n int) Option
 func WithMaxStations(n int) Option
+func WithMaxStationsPerSource(n int) Option
 func WithMessageAuthorizer(a ocpp.MessageAuthorizer) Option
 func WithMetrics(m ocpp.Metrics) Option
 func WithOriginPatterns(patterns ...string) Option
@@ -62,6 +69,7 @@ func WithPingInterval(d time.Duration) Option
 func WithReplacePolicy(p ReplacePolicy) Option
 func WithResponseTimeout(d time.Duration) Option
 func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, error)) Option
+func WithTCPKeepAlive(cfg net.KeepAliveConfig) Option
 func WithTLS(cfg *tls.Config) Option
 func WithWriteTimeout(d time.Duration) Option
 func WithoutAuthentication() Option
@@ -73,7 +81,7 @@ type ReplacePolicy uint8
 type Secret string
 type Server struct { }
 type Session struct { }
-type Stats struct { Sessions int Lingering int HandlersAbandoned uint64 ConnectionsAbandoned uint64 ObservationsDropped uint64 SecurityObservationsDropped uint64 ObservationsCoalesced uint64 ObservationsAbandoned uint64 SessionHandlersAbandoned uint64 AfterResponseRunning int AfterResponseStarted uint64 AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 DecisionsAbandoned uint64 AuthenticationsRunning int AuthenticationsAbandoned uint64 TLSHandshakesRunning int TLSHandshakesAbandoned uint64 SendsDropped uint64 }
+type Stats struct { Sessions int Lingering int HandlersAbandoned uint64 ConnectionsAbandoned uint64 ObservationsDropped uint64 SecurityObservationsDropped uint64 ObservationsCoalesced uint64 ObservationsAbandoned uint64 SessionHandlersAbandoned uint64 AfterResponseRunning int AfterResponseStarted uint64 AfterResponseRefused uint64 DecisionsRunning int DecisionsRefused uint64 DecisionsTimedOut uint64 DecisionsAbandoned uint64 AuthenticationsRunning int AuthenticationsAbandoned uint64 TLSHandshakesRunning int TLSHandshakesAbandoned uint64 SendsDropped uint64 ConnectionsPending int ConnectionsRefused uint64 ConnectionsTimedOut uint64 PendingConnectionsClosed uint64 SourceShareRefused uint64 }
 type StatusError struct { Code int Err error }
 var ErrAlreadyConnected
 var ErrInvalidIdentity

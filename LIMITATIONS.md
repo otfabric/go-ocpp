@@ -143,22 +143,53 @@ not decide, and what they leave to the application:
   context ends at `WithHandshakeTimeout`, `Shutdown`, `Close` or the end of
   the station's request, and the station is refused then with HTTP 503,
   but Go cannot stop the call: its goroutine and its place in the
-  `WithMaxStations` budget, and in its source's share of it, stay taken
+  `WithMaxStations` budget, and in its source's share, stay taken
   until it returns (`Stats().AuthenticationsRunning`; each such call is
   counted in `Stats().AuthenticationsAbandoned`); while the places are
   taken new stations, or new stations of that source, are refused with
   HTTP 503. It must not use the `ConnectRequest`'s `Request` after its
   context ends: the request has been answered.
 - **Behind a reverse proxy, a source is the proxy.** The share of one
-  source (an IPv4 address, or an IPv6 /64) in the requests waiting for the
-  `Authenticator`, and in the TLS handshakes, is counted by the network
-  peer: behind a proxy every station has the proxy's address, so the share
-  limits the proxy as a whole. Put a limit per client in the proxy, or in
-  front of a mounted `Server`.
+  source (an IPv4 address, or an IPv6 /64; `WithMaxStationsPerSource`) is
+  counted by the network peer: behind a proxy, an OCPP 2.0.1 Local
+  Controller or a NAT every station has the same address, so the share
+  limits them as a whole. Configure a share for them (it must stay below
+  `WithMaxStations`), and put a limit per client in the proxy. Every peer
+  address that is not an IP address (a Unix socket, an in-memory
+  connection) is one source.
+- **A mounted `Server` counts from `ServeHTTP` on.** Mounted in an
+  `http.Server` of the application that serves its listener itself, the
+  `Server` counts a connection's request and session against its source's
+  share, but not its TLS handshake or request headers: those are that
+  server's to bound, as is the TCP keep-alive of its connections.
+  `Server.ServeWith` serves the application's `http.Server` with the
+  accounting and the keep-alive of the server's own listener.
+- **A station that stopped answering is noticed within 30 s on TCP, on
+  most platforms.** The server's own listener sets a TCP keep-alive of
+  15 s, then 3 probes 5 s apart, on every TCP connection, and on Linux a
+  `TCP_USER_TIMEOUT` of the same 30 s (`DeadPeerBound`). OpenBSD sets no
+  keep-alive value per connection, so its system-wide
+  `net.inet.tcp.keepidle` and `keepintvl` apply: by default 2 hours
+  before the first probe, then 8 probes 75 s apart, about 2 h 10 min
+  (`TCPTV_KEEPIDLE`, `TCPTV_KEEPINTVL`, `TCPTV_KEEPCNT` in OpenBSD's
+  `sys/netinet/tcp_timer.h`, revision 1.28). Windows before 10 version
+  1709 cannot set the count, so 10 probes apply (65 s). On every platform
+  but Linux, data the station does not acknowledge is bounded by the
+  write deadline (`WithWriteTimeout`, at most 30 s) only while it is
+  written; data the kernel has taken is otherwise retransmitted for the
+  kernel's time. A listener whose connections are not TCP relies on its
+  own transport. Where the 30 s bound is not met (OpenBSD, Windows before
+  10 version 1709, data the station does not acknowledge outside Linux,
+  a listener that is not TCP), set `WithPingInterval(d)`: a station that
+  stopped answering is then noticed within about 2d (the next ping, then
+  its pong deadline of at most `d`) on any platform.
+  With one or two stations (a share of one), a station that reconnects
+  from the same address is admitted once its previous connection is
+  detected closed (within about 30 s, or sooner with a ping interval).
 - **A `tls.Config` callback that ignores its context holds its place.**
   With `WithTLS` on its own listener the server counts the TLS handshakes
-  (`WithMaxStations`, an eighth per source) and closes the connection at
-  `WithHandshakeTimeout`, but Go cannot stop a `GetCertificate` or
+  (`WithMaxStations`, and the source's share) and closes the connection at
+  `WithHandshakeTimeout` from accept, but Go cannot stop a `GetCertificate` or
   `VerifyPeerCertificate` that does not return: its goroutine and its
   place stay taken until it returns. A `Server` mounted in an
   `http.Server` of the application leaves the TLS handshake to that

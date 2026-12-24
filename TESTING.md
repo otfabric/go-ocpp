@@ -112,12 +112,39 @@ callbacks of the `tls.Config` run counted and with a deadline
 |---|---|---|
 | C1 | `TestAuthenticatorDeadline` | the `Authenticator`'s context ends at `WithHandshakeTimeout`; a late allow is refused |
 | C1, C4, C11 | `TestAuthenticatorWaitBounded`, `TestAuthenticatorLateDecision` | an `Authenticator` that ignores its context: the station gets HTTP 503 at the handshake timeout (`DecisionTimedOut`), at `Shutdown` or `Close`, or when it leaves (`DecisionEnded`), without waiting for it; the call is counted (`AuthenticationsAbandoned`) and keeps its place until it returns; its late decision admits nothing |
-| C1, C5 | `TestTLSHandshakeShareOfOneSource` | one source (an IPv4 address, or an IPv6 /64) has at most an eighth of the handshake budget: the next connection is closed at once and reported, while another source's handshake completes |
-| C1, C5 | `TestAuthenticatorShareOfOneSource` | over ws:// and wss://, one source (an IPv4 address, or an IPv6 /64) has at most an eighth of the requests waiting for the `Authenticator`: past it a request is answered 503 at once without asking, another source is still asked, and the units return when the decisions do |
+| C1, C5 | `TestTLSHandshakeShareOfOneSource` | one source (an IPv4 address, or an IPv6 /64) has at most its share (`WithMaxStationsPerSource`, by default an eighth of `WithMaxStations`) of connections: past it the next connection is closed at once and reported, while another source's handshake completes |
+| C1, C5 | `TestAuthenticatorShareOfOneSource` | over ws:// and wss://, one source with its share of connections waiting for the `Authenticator`: past it a connection is closed at accept without asking, another source is still asked, and the places return when the decisions do |
 | C5 | `TestAuthenticatorBudget` | with the budget of pending authentications taken, the next station gets HTTP 503 at once and the `Authenticator` is not asked; an admitted session is served |
 | C5 | `TestTLSHandshakeBudget` | at `WithMaxStations` handshakes in progress the next connection is closed at once; every refusal is reported, also while the report blocks |
 | C4 | `TestShutdownEndsTLSHandshakes`, `TestAuthenticatorNotAskedAfterShutdown` | `Shutdown` ends the handshakes in progress and their callbacks' contexts, and does not wait for a callback that ignores it; after `Shutdown` began the `Authenticator` is not asked |
 | C11 | `TestTLSHandshakeDeadlineClosesTheConnection` | the deadline closes the connection while `GetCertificate` ignores it; the callback keeps its place until it returns, and the place is free after |
+
+### Connections and sources
+
+Every connection of the server's own listener is counted from accept, and
+one source has one share over a connection's whole life
+(`server/source_test.go`, `server/source_api_test.go`; deterministic,
+`testing/synctest` with in-memory connections).
+
+| Row | Test | What it shows |
+|---|---|---|
+| C1, C5 | `TestOneSourceHoldsItsShareOfConnectionsWithoutHeaders` | 300 connections of one source that send no request: past its share they are closed at accept, the goroutines stay bounded, and a kept connection and another source are still served |
+| C1, C5 | `TestOneSourceHoldsItsShareOfSessions` | with `Serve` and mounted, with and without an `Authenticator`: one source's sessions stop at its share; another source is admitted |
+| C5 | `TestSourceShareByAddress`, `TestRemotesWithoutAnIPAddressShareOneSource` | the source is the IPv4 address (an IPv4-mapped address too) or the IPv6 /64; every remote address that is not an IP address is one source |
+| C1, C5 | `TestSourceShareCountsEveryPhase` | with `Serve`, with TLS and mounted, connections in the TLS handshake, sending headers, waiting for the `Authenticator` and as sessions count against one share |
+| C5, C11 | `TestSourceShareWhileAuthenticatorsOutliveTheirRequests` | an `Authenticator` that ignores its context: its calls keep their source's places until they return, so one source never holds more than its share of the budget, and another source is admitted meanwhile |
+| C5 | `TestReplacementCountsAgainstItsOwnSource`, `TestReplacementFromTheSameSource` | a replacement takes a place of its own source; the replaced session keeps its source's place until it is released; with three or more stations a station reconnects from the address of its open session at once; with two, once the previous connection is detected closed, within `DeadPeerBound` and `ReplacedDrain` (detection simulated through the keep-alive seam) |
+| C4, C5 | `TestReplacedSessionReleasedWithinDrain` | a replaced session whose station neither answers the closing handshake nor reads gives its source's place back at `ReplacedDrain`, not at the closing handshake's bound |
+| C1, C5 | `TestSourceShareWhileReplacedHandlersBlock` | while the handlers of replaced sessions block, the source never holds more than its share; the reconnections past it are refused and leave no goroutine behind |
+| C11 | `TestDeadPeerWithDataInFlight` | a station that stops reading while a CALL is written is noticed at the write deadline, and its reconnection admitted within `DeadPeerBound` and `ReplacedDrain`; a station that never answers a ping is noticed at the write timeout, however long the ping interval |
+| C5 | `TestUserTimeoutOnTCPConnections` (Linux) | `Serve` on a real TCP listener sets `TCP_USER_TIMEOUT` (30000 ms, or the shortened bound of `WithTCPKeepAlive`) and the keep-alive values, read back with `getsockopt` |
+| C5 | `TestKeepAliveOnAcceptedConnections`, `TestDeadPeerBoundOptions` | `Serve`, `Serve` with TLS and `ServeWith` set the TCP keep-alive (the default or a shorter one) on every connection, below TLS; a platform that cannot set every value keeps its own and is logged once; no option turns it off, lengthens it or the write timeout |
+| C5 | `TestDefaultShareOfSmallTotals`, `TestMaxStationsPerSource`, `TestExplicitSourceShare` | the default share (1 for totals 1 and 2; 2 for 3 to 23; 3 for 24; 128 for 1024) admits that many stations of a source and refuses the next; `New` refuses a share that is negative or not below a total above one |
+| C1, C5 | `TestSourceShareRefusalEndsTheConnection` | a request past the share gets HTTP 503 without the `Authenticator` being asked or its body read, and its connection is closed |
+| C1, C5, C11 | `TestTotalOfConnectionsWithoutRequest`, `TestDeadlineFromAccept`, `TestIdleConnectionPastTheTotal`, `TestPendingConnectionCounts` | at most `WithMaxStations` connections wait for their request; one deadline from accept bounds the TLS handshake and the headers together, also when bytes trickle in; the counts in `Stats` |
+| C4 | `TestCloseCountsPendingConnections` | `Close` and `Shutdown` close the pending connections without the clock moving, count them, and leave no goroutine of the library |
+| C1, C5 | `TestServeWith`, `TestServeWithDefaults` | an application's `http.Server` with its own handler and `ConnState`: its callback is still called, a wrapping handler is still counted, an idle connection times out, and `Close` ends it |
+| C6 | `TestAcceptRefusalsKeepSecurityFacts` | OBS-R03: with the ordinary consumer blocked and refusals at accept from many sources and from one, another station's authentication refusal and decision are admitted and delivered; the losses are counted apart |
 
 ### Application callbacks (C1-C12)
 

@@ -236,7 +236,7 @@ func (e *Endpoint) pingLoop() {
 		case <-t.C:
 		}
 		before := e.readerWaits.Load()
-		ctx, cancel := context.WithTimeout(e.ctx, e.cfg.PingInterval)
+		ctx, cancel := context.WithTimeout(e.ctx, e.cfg.PongTimeout)
 		err := e.conn.Ping(ctx)
 		cancel()
 		if err != nil && e.ctx.Err() == nil {
@@ -245,7 +245,7 @@ func (e *Endpoint) pingLoop() {
 				continue
 			}
 			e.log.Warn("no pong: closing", "error", err)
-			e.CloseWith(lost(fmt.Errorf("no pong within %s: %w", e.cfg.PingInterval, err)), 0, "")
+			e.CloseWith(lost(fmt.Errorf("no pong within %s: %w", e.cfg.PongTimeout, err)), 0, "")
 			return
 		}
 	}

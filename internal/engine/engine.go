@@ -72,6 +72,9 @@ type Config struct {
 	// waits for room in the incoming queue is not counted (pingLoop). Zero:
 	// no pings.
 	PingInterval time.Duration
+	// PongTimeout bounds the wait for the pong of a ping; zero: the
+	// PingInterval.
+	PongTimeout time.Duration
 	// MaxBadMessages closes the connection (status 1008) once that many
 	// malformed frames have been received on it. Zero: no limit.
 	MaxBadMessages int
@@ -257,6 +260,9 @@ func New(conn transport.Conn, cfg Config) *Endpoint {
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = DefaultWriteTimeout
 	}
+	if cfg.PongTimeout <= 0 {
+		cfg.PongTimeout = cfg.PingInterval
+	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = ocpp.NopMetrics{}
 	}
@@ -440,6 +446,19 @@ func (e *Endpoint) CloseWith(cause error, code int, reason string) {
 		e.shutdown(cause, code, reason)
 		e.Start()
 	}()
+}
+
+// CloseWithin is CloseWith whose closing handshake is cut short after d:
+// the connection is then aborted, whatever the peer does.
+func (e *Endpoint) CloseWithin(cause error, code int, reason string, d time.Duration) {
+	time.AfterFunc(d, func() {
+		select {
+		case <-e.ioDone:
+		default:
+			e.conn.Abort()
+		}
+	})
+	e.CloseWith(cause, code, reason)
 }
 
 // shutdown ends the endpoint with cause. A code of zero aborts the

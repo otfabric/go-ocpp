@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -56,10 +57,11 @@ func upgrade(conn net.Conn, id string) <-chan int {
 	return status
 }
 
-// One source holds at most an eighth of WithMaxStations requests waiting
-// for the Authenticator: past that it is answered 503 at once, without
-// asking, and a request from another source is still asked about. Over
-// ws:// and over wss:// through the server's own TLS listener.
+// One source holds at most its share (an eighth of WithMaxStations) of
+// connections: with its share waiting for the Authenticator, its next
+// connection is closed at accept, without asking, and a request from
+// another source is still asked about. Over ws:// and over wss:// through
+// the server's own TLS listener.
 func TestAuthenticatorShareOfOneSource(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ws", true: "wss"}[secure], func(t *testing.T) {
@@ -80,12 +82,15 @@ func TestAuthenticatorShareOfOneSource(t *testing.T) {
 			served := make(chan error, 1)
 			go func() { served <- srv.Serve(ln) }()
 			var conns []net.Conn
+			// dial returns nil when the server closed the connection
+			// during the TLS handshake.
 			dial := func(ip string) net.Conn {
 				conn := ln.dial(t, ip)
 				if secure {
 					tc := tls.Client(conn, &tls.Config{ServerName: "localhost", RootCAs: p.caPool})
 					if err := tc.Handshake(); err != nil {
-						t.Fatalf("TLS handshake from %s: %v", ip, err)
+						_ = conn.Close()
+						return nil
 					}
 					conn = tc
 				}
@@ -93,29 +98,39 @@ func TestAuthenticatorShareOfOneSource(t *testing.T) {
 				return conn
 			}
 
-			// The source sends as many requests as the whole budget: its
-			// share is asked about, the others are refused at once.
+			// The source opens as many connections as the whole budget:
+			// its share is asked about, the others are closed at once.
 			var held []<-chan int
+			var heldConns []net.Conn
 			refused := 0
 			for i := range maxStations {
 				id := fmt.Sprint("A", i)
-				status := upgrade(dial("10.0.5.1"), id)
+				conn := dial("10.0.5.1")
+				if conn == nil {
+					if i < share {
+						t.Fatalf("connection %d of one source closed in its TLS handshake", i+1)
+					}
+					refused++
+					continue
+				}
+				status := upgrade(conn, id)
 				select {
 				case got := <-auth.entered:
 					if i >= share {
 						t.Errorf("request %d of one source reached the Authenticator (%s)", i+1, got)
 					}
 					held = append(held, status)
+					heldConns = append(heldConns, conn)
 				case code := <-status:
-					if i < share || code != http.StatusServiceUnavailable {
-						t.Fatalf("request %d of one source = %d", i+1, code)
+					if i < share || code != 0 {
+						t.Fatalf("request %d of one source = %d, want the connection closed", i+1, code)
 					}
 					refused++
 				}
 			}
 			if refused != maxStations-share {
-				t.Errorf("%d of one source's %d requests refused, want %d", refused, maxStations, maxStations-share)
-			} else if err := failed.next(t, server.ErrStationLimit); !strings.Contains(err.Error(), "authentications in progress from 10.0.5.1") {
+				t.Errorf("%d of one source's %d connections refused, want %d", refused, maxStations, maxStations-share)
+			} else if err := failed.next(t, server.ErrStationLimit); !strings.Contains(err.Error(), "2 connections from 10.0.5.1") {
 				t.Errorf("the refusal reported: %v", err)
 			}
 			// Another source is still asked about.
@@ -136,8 +151,13 @@ func TestAuthenticatorShareOfOneSource(t *testing.T) {
 					t.Errorf("a held request, refused by the Authenticator = %d", code)
 				}
 			}
-			// The decisions returned and gave their units back: the source
-			// is asked about again.
+			// The decisions returned and the server closed their
+			// connections, which gave the source's places back (a place is
+			// given back before the station sees the end of its
+			// connection): the source is asked about again.
+			for _, conn := range heldConns {
+				_, _ = io.Copy(io.Discard, conn)
+			}
 			status = upgrade(dial("10.0.5.1"), "again")
 			if got := <-auth.entered; got != "again" {
 				t.Errorf("asked about %s, want again", got)

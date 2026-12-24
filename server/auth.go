@@ -64,8 +64,8 @@ func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 //
 // Authenticate is called on a goroutine of its own for each station's
 // HTTP request, for several stations at once: at most WithMaxStations at a
-// time, an eighth of them (at least one) per source, after which a station
-// is refused with HTTP 503 without asking it. Its context ends when the
+// time, a source's share of them (WithMaxStationsPerSource) per source,
+// after which a station is refused with HTTP 503 without asking it. Its context ends when the
 // station leaves, WithHandshakeTimeout after it is called, or when
 // Shutdown or Close begins; it may block within it. The request waits for
 // it no longer: then the station is refused with HTTP 503
@@ -73,7 +73,8 @@ func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 // otherwise), the call is counted (Stats.AuthenticationsAbandoned), and
 // its decision, when it returns, is ignored and logged; an allow returned
 // as the wait ends refuses too. One that does not return keeps its place
-// in that count until it does (Stats.AuthenticationsRunning). One that
+// in that count, and in its source's share, until it does
+// (Stats.AuthenticationsRunning). One that
 // panics or calls runtime.Goexit is recovered by the server, logged with
 // its stack, and refuses (HTTP 500, DecisionFailed); so does a refusal
 // whose error panics while the server reads it. Its place is given back

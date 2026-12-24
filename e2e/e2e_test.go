@@ -321,15 +321,21 @@ func TestSessionReplacement(t *testing.T) {
 
 func TestRejectNewAndLimits(t *testing.T) {
 	noLeak(t)
-	_, base := csms(t, nil, server.WithHandler(ocpp.V16, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
+	// Each station from a source of its own: a source's share of a total
+	// of one is one connection.
+	ln := pipeCSMS(t, server.WithHandler(ocpp.V16, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
 		server.WithReplacePolicy(server.RejectNew), server.WithMaxStations(1))
-	a := station(t, base+"A", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	const base = "ws://csms/ocpp/"
+	from := func(id, ip string) *client.Client {
+		return station(t, base+id, client.WithInsecureTransport(), client.WithVersions(ocpp.V16), client.WithHTTPClient(ln.client(ip)))
+	}
+	a := from("A", "10.0.9.1")
 	connect(t, a)
-	dup := station(t, base+"A", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	dup := from("A", "10.0.9.2")
 	if err := dup.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Errorf("duplicate under RejectNew: %v", err)
 	}
-	b := station(t, base+"B", client.WithInsecureTransport(), client.WithVersions(ocpp.V16))
+	b := from("B", "10.0.9.3")
 	if err := b.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Errorf("over the station limit: %v", err)
 	}

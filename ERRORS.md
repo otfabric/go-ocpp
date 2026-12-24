@@ -74,7 +74,7 @@ Package `server` adds:
 | `server.ErrOriginRefused` | `OnConnectFailed`: a browser Origin of another host (HTTP 403) |
 | `server.ErrNotAuthenticated` | `OnConnectFailed`: the `Authenticator` refused or failed; its error is wrapped next to it |
 | `server.ErrAlreadyConnected` | `OnConnectFailed`: `RejectNew` and the identity is connected (HTTP 409) |
-| `server.ErrStationLimit` | `OnConnectFailed`: `WithMaxStations` reached (HTTP 503) |
+| `server.ErrStationLimit` | `OnConnectFailed`: `WithMaxStations` reached (HTTP 503), the source's share (`WithMaxStationsPerSource`) reached (HTTP 503 before the `Authenticator`), or, on the server's own listener, a connection closed at accept for either ("N connections wait for their request", "N connections from SOURCE") |
 
 ## Other packages
 
@@ -218,7 +218,7 @@ authenticator at Error).
 | 404 | No identity in the URL; `server.ErrUnknownStation` from the authenticator | `server.ErrInvalidIdentity`; `server.ErrNotAuthenticated` |
 | 409 | The identity is connected and the policy is `RejectNew` | `server.ErrAlreadyConnected` |
 | 500 | The authenticator panicked or called `runtime.Goexit`, or so did a method of its error while the server read it | `server.ErrNotAuthenticated`, `ocpp.ErrHandlerPanic` |
-| 503 | `WithMaxStations` reached; the server is shutting down; the authenticator did not decide within the handshake timeout, or before the station's request ended or `Shutdown` or `Close` began | `server.ErrStationLimit`; `ocpp.ErrClosed`; `ocpp.ErrTimeout`; `ocpp.ErrDecisionEnded` |
+| 503 | `WithMaxStations` reached; the source's share (`WithMaxStationsPerSource`) reached; the server is shutting down; the authenticator did not decide within the handshake timeout, or before the station's request ended or `Shutdown` or `Close` began | `server.ErrStationLimit`; `ocpp.ErrClosed`; `ocpp.ErrTimeout`; `ocpp.ErrDecisionEnded` |
 | 101, then close 1008 | No OCPP subprotocol in common: the handshake completes without one and the connection is closed (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2); the client's error also wraps `ocpp.ErrUnsupportedVersion` | `ocpp.ErrUnsupportedVersion` |
 
 ## WebSocket close codes
