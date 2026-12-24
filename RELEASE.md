@@ -5,22 +5,198 @@ tag, GitHub release); the section of the version below is the release's
 notes. Before v1.0.0 a minor release may change the API: every change is
 listed here, and COMPATIBILITY.md has the stability rules.
 
-## v0.9.1
+## v0.10.0
 
-**Date:** 2026-12-15
+**Date:** 2026-12-24
 **Previous release:** v0.9.0
 
 ## Summary
 
-A patch release. The debug messages of the request path are built only
-when the logger records them: the Hardening workflow's 32-bit job failed
-the allocation budget of a SEND, which these messages pushed over on
-linux/386. The policy pin moves to otfabric/engineering policy 1.11 and
-the interop suite to the ocpp-interop v0.10.4 images; it also exchanges
-the `full` and `enums` fixtures of ocpp-interop. No API changes; no
-dependency changes.
+A minor release that changes how the server counts connections and
+sessions, and how soon it notices a station that stopped answering. A
+server that listens itself (`ListenAndServe`, `Serve`, and the new
+`ServeWith`) counts every connection from accept: at most
+`WithMaxStations` connections wait for their request, TLS handshakes
+included, and one deadline, `WithHandshakeTimeout` from accept, bounds the
+TLS handshake and the request headers together. One source (an IPv4
+address, an IPv6 /64, or every remote address that is not an IP address,
+together) has one share of everything it holds over a connection's whole
+life: its connections from accept until they close, its requests in
+`ServeHTTP`, waiting for the `Authenticator` included, and its sessions,
+also those that have ended or were replaced while their application code
+runs. The share is set with the new `WithMaxStationsPerSource`; by default
+it is 1 with one or two stations, and with three or more
+max(2, `WithMaxStations`/8), always below the total. A replaced session
+is closed at once and gives its place back within `ReplacedDrain` (2 s).
+Every TCP connection of the server's own listener has a TCP keep-alive
+(15 s, then 3 probes 5 s apart), and writes and pongs have deadlines of
+at most `DeadPeerBound` (30 s). New API: `Server.ServeWith`,
+`WithMaxStationsPerSource`, `WithTCPKeepAlive`, the constants
+`DefaultKeepAliveIdle`, `DefaultKeepAliveInterval`,
+`DefaultKeepAliveCount`, `DeadPeerBound` and `ReplacedDrain`, fields of
+`server.Stats`. The debug messages of the request path are built only when
+the logger records them. The policy pin moves to otfabric/engineering
+policy 1.11 and the interop suite to the ocpp-interop v0.10.4 images; it
+also exchanges their `full` and `enums` fixtures. No dependency changes.
 
 ## Changes
+
+### Breaking
+
+No exported identifier is removed or changed; `server.Stats` gains fields
+(a composite literal of it without field names no longer compiles). The
+contracts below change;
+[docs/upgrading.md](docs/upgrading.md#v0100-one-share-per-source-from-accept)
+has examples.
+
+- **A server that listens itself counts connections from accept.**
+  Before: `Serve` and `ListenAndServe` counted a connection only while its
+  TLS handshake ran (with `WithTLS`) and once its request reached
+  `ServeHTTP`; between the two, and on a plain listener from accept, a
+  connection that had not sent its request headers was not counted, and
+  `WithHandshakeTimeout` bounded the TLS handshake and the headers each on
+  their own. Now: every connection is counted from accept until its
+  request reaches the handler, and again while a kept-alive connection
+  waits for its next request: at most `WithMaxStations` at a time
+  (`Stats().ConnectionsPending`); past it a connection is closed at once
+  (`Stats().ConnectionsRefused`, `ErrStationLimit` to
+  `Metrics.OnConnectFailed`). One deadline, `WithHandshakeTimeout` from
+  accept, bounds the TLS handshake and the headers together, however
+  slowly their bytes arrive (`Stats().ConnectionsTimedOut`). No option
+  restores the uncounted phase. Who notices: a CSMS to which more than
+  `WithMaxStations` connections arrive at once (stations reconnecting
+  after a restart): those past it are closed and redial; a station whose
+  TLS handshake and request together take longer than the handshake
+  timeout (10 s by default) on a slow link.
+- **One share per source over a connection's whole life.** Before: one
+  source had at most an eighth of `WithMaxStations` (at least one) of the
+  requests waiting for the `Authenticator` and of the TLS handshakes in
+  progress; its connections before the request and its sessions had no
+  share. Now: one share, `WithMaxStationsPerSource`, counts everything a
+  source holds at once: with `Serve`, `ListenAndServe` or `ServeWith` its
+  connections from accept until they close, whatever they are doing; its
+  requests in `ServeHTTP`, waiting for the `Authenticator` included; calls
+  of the `Authenticator` that outlive their request, until they return; and
+  its sessions, also a session that has ended or was replaced while its
+  application code runs (`Stats().Lingering`). Past it a connection is
+  closed at accept, and a request is refused with HTTP 503 before the
+  `Authenticator` is asked, before the replace policy, and without
+  reading its body (`ErrStationLimit`, `Stats().SourceShareRefused`).
+  Authenticated stations have no share of their own. The default share is
+  1 with one or two stations, and with three or more
+  max(2, `WithMaxStations`/8), always below the total; `New` refuses a
+  share that is negative, or not below `WithMaxStations` when that is
+  above one (`ocpp.ErrInvalidOption`). No option restores the uncounted
+  phase or lets one source take every place. Who notices: deployments
+  with more stations behind one address than the default share, which now
+  share one source's places: an OCPP 2.0.1 Local Controller, many
+  stations behind one NAT, a CSMS behind a reverse proxy (every station
+  has the proxy's address), and tests and tools that connect many
+  stations from the loopback address. They configure
+  `WithMaxStationsPerSource`, still below the total.
+- **A replacement counts against its own source; the replaced session is
+  released within `ReplacedDrain`.** Before: sessions were not counted per
+  source, and a replaced session's closing handshake could take up to its
+  bound (10 s). Now: a connection that replaces a session of the same
+  identity (`ReplaceExisting`) takes a place of its own source's share; the
+  replaced session is closed at once, its closing handshake is cut short
+  at `ReplacedDrain` (2 s) whatever the station does, and its place in its
+  source's share is given back then, or, while its application code (a
+  handler, onConnect, onDisconnect) still runs, when that returns. Who
+  notices: a station that does not answer the closing handshake of its
+  replaced connection within 2 s, whose connection is now closed then; an
+  application whose handlers of replaced sessions block, which keep their
+  source's places until they return.
+- **A station that stopped answering is noticed within `DeadPeerBound`.**
+  Before: the server's own listener left TCP keep-alive at Go's default
+  (15 s, then 9 probes 15 s apart: 150 s), `WithWriteTimeout` accepted
+  any duration, and a pong was awaited for the whole `WithPingInterval`.
+  Now: every connection that `ListenAndServe`, `Serve` and `ServeWith`
+  accept from a TCP listener has a TCP keep-alive of 15 s, then 3 probes
+  5 s apart, set below TLS, and on Linux a `TCP_USER_TIMEOUT` of the same
+  30 s, so that unacknowledged data is bounded too; `WithTCPKeepAlive`
+  may only shorten it, and `New` refuses one that is off, zero, negative
+  or longer (`ocpp.ErrInvalidOption`). `WithWriteTimeout` above
+  `DeadPeerBound` (30 s) is refused, and a pong is awaited at most the
+  write timeout. With one or two stations, a station that reconnects from
+  the same address is admitted once its previous connection is detected
+  closed (within about 30 s, or sooner with a ping interval). Where the
+  platform cannot set every keep-alive value, its own values apply to
+  what it cannot set, and the first such connection is logged at Warn:
+  OpenBSD sets no keep-alive value per connection, so its system-wide
+  `net.inet.tcp.keepidle` and `keepintvl` apply (by default 2 hours, then
+  8 probes 75 s apart: about 2 h 10 min; OpenBSD `sys/netinet/tcp_timer.h`
+  revision 1.28), and Windows before 10 version 1709 cannot set the count
+  (10 probes: 15 s + 10 × 5 s = 65 s). On every platform other than
+  Linux, data in flight to a station is bounded by the write deadline only
+  while it is written. In these cases `WithPingInterval(d)` bounds the
+  detection at about 2d on any platform. A listener whose connections are
+  not TCP relies on its own transport to notice a station that stopped
+  answering; its connections count against their source's share all the
+  same. Who notices: an application that set `WithWriteTimeout` above
+  30 s, or `WithPingInterval` above the write timeout and relied on the
+  longer pong wait.
+- **A refusal for the share comes first.** Before: a second connection of
+  a connected identity from the same address was refused with HTTP 409
+  (`RejectNew`), and a wrong password with 401. Now: a request from a
+  source that holds its share is refused with HTTP 503 before either. Who
+  notices: tools and tests that expect 409 or 401 for a request from an
+  address at its share.
+- **Remote addresses that are not IP addresses are one source.** Before:
+  each such `RemoteAddr` (a Unix socket, an in-memory pipe, an empty
+  address) was a source of its own, by its text. Now: they are one source,
+  shared by all of them. Who notices: an application that mounts the
+  `Server` on a transport without IP remote addresses (a Unix socket
+  behind a proxy, an in-memory listener); give it a share that fits,
+  below the total.
+- **A mounted `Server` counts from `ServeHTTP` on.** Before and now, an
+  `http.Server` of the application that serves its listener itself reads
+  the request headers before the `Server` sees the request, so only the
+  application bounds that phase, and its connections' keep-alive is the
+  application's. New: the share counts their requests and sessions from
+  `ServeHTTP` on; `ServeWith` serves the application's `http.Server` with
+  the accounting and the keep-alive of `Serve` from accept. Who notices:
+  an application that mounts the `Server` (see the share above).
+- **Error texts.** `ErrStationLimit` errors now say "N connections wait
+  for their request" (the total of pending connections) and "N
+  connections from SOURCE" (the share). Who notices: code that matched
+  the text instead of `errors.Is`.
+
+### Migration
+
+- A site with more stations behind one address than the default share (a
+  Local Controller, a NAT, a reverse proxy): set the share explicitly,
+  below the total.
+
+  ```go
+  srv, err := server.New(
+  	server.WithMaxStations(2000),
+  	server.WithMaxStationsPerSource(1500), // the Local Controller's stations, below the total
+  	// ...
+  )
+  ```
+
+- An application with an `http.Server` of its own (other routes, a
+  handler in front of the `Server`): serve it with `ServeWith`, which
+  counts its connections from accept and sets their keep-alive;
+  `Shutdown` and `Close` of the `Server` close it.
+
+  ```go
+  mux := http.NewServeMux()
+  mux.Handle("/ocpp/", srv)
+  mux.HandleFunc("/health", health)
+  hs := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second}
+  go func() { errc <- srv.ServeWith(hs, ln) }() // ocpp.ErrClosed after Shutdown
+  ```
+
+- One or two stations that reconnect from the address of their open
+  session: they are admitted once the previous connection is noticed
+  closed; set `WithPingInterval` to notice it sooner.
+- `WithWriteTimeout` above 30 s: lower it to `DeadPeerBound` or below.
+- Code that matches the text of `ErrStationLimit`: use `errors.Is`. Read
+  `Stats().ConnectionsRefused`, `ConnectionsTimedOut` and
+  `SourceShareRefused` for the connections and requests the total, the
+  deadline and the share refused.
 
 ### Fixed
 
@@ -39,6 +215,8 @@ dependency changes.
 
 ### Tests
 
+- On Linux, `TestUserTimeoutOnTCPConnections` reads the keep-alive values
+  and `TCP_USER_TIMEOUT` back from an accepted connection.
 - `TestRequestPathDebugMessages`: the debug messages are still written at
   debug.
 - The goroutine-leak check of the server's unregistered-connection tests
@@ -62,8 +240,14 @@ dependency changes.
 
 ## Verification
 
-- `make check`; the Hardening workflow's 32-bit job.
+- `make check`; `go test -race` of the changed packages; the concurrency
+  tests 50 times at `-cpu 2,4`.
+- Changed-line coverage against v0.9.0: no uncovered changed statement.
+- gorelease against v0.9.0.
+- The tests on linux/386 (what the Hardening workflow runs).
 - Interop against the ocpp-interop v0.10.4 images (CI).
+- ocppctl and ocpp-interop (`own/go-ocpp`) build and pass their tests
+  with a local `replace`.
 
 ---
 

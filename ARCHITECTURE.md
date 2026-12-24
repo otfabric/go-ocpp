@@ -509,7 +509,35 @@ if ok {
 - `Server` implements `http.Handler`. It takes the station identity from the
   last path segment, so it can be mounted under any prefix. `ListenAndServe`
   and `Serve(net.Listener)` are provided for applications without an HTTP
-  server.
+  server, and `ServeWith(*http.Server, net.Listener)` for an application
+  with an `http.Server` of its own. All three accept the connections
+  through one acceptor of the library (`server/handshake.go`): it counts
+  every connection from accept until its request reaches the handler
+  (`WithMaxStations` at a time, TLS handshakes included), closes it at
+  `WithHandshakeTimeout` from accept if its request has not reached the
+  handler by then, and charges it to its source (an IPv4 address, an IPv6
+  /64; every address that is not an IP address is one source) until it
+  closes. The `http.Server`'s `ConnState` hook tells it when a request
+  reaches the handler and when a kept-alive connection waits again. It
+  sets a TCP keep-alive (15 s, 3 probes 5 s apart) on every TCP
+  connection below TLS, and on Linux `TCP_USER_TIMEOUT`, so that a station
+  that stopped answering is noticed within `DeadPeerBound` (30 s), and
+  with it the places its connection held.
+- One share per source (`WithMaxStationsPerSource`, below
+  `WithMaxStations`) counts what a source holds over a connection's whole
+  life: the acceptor's connections, and in `ServeHTTP` the requests, also
+  those waiting for the `Authenticator`, a call of the `Authenticator`
+  that outlives its request until it returns, and the sessions until they
+  are released (their application code included). A replacement takes a place
+  of its own source; the replaced session is closed at once, its closing
+  handshake cut short at `ReplacedDrain` (2 s), and it keeps its source's
+  place until then, or until its application code returns. The default
+  share is 1 with one or two stations and max(2, total/8) with more, so
+  that with three or more a station can reconnect from the address of its
+  open session. A request past the share is refused with HTTP 503 before
+  the `Authenticator` and the replace policy; a connection past it is
+  closed at accept. A `Server` mounted in an `http.Server` that serves its
+  listener itself counts from `ServeHTTP` on.
 - The versions offered are those that have a handler. A station that offers
   no supported subprotocol gets a completed handshake without one, and the
   connection is closed at once with status 1008 (T1; see the refusals
@@ -534,8 +562,9 @@ if ok {
   specifies this behaviour is to be checked (SPECIFICATIONS.md S4).
 - Limits: the maximum number of stations (default 10 000, then HTTP 503), the
   message size (default 64 KiB; a larger message closes the connection with
-  1009), the time to read the request headers when the server listens itself
-  (default 10 s), the response timeout (default 30 s) and the queue of calls
+  1009), the time from accept to the request, TLS handshake included, when
+  the server listens itself (default 10 s), the share of one source (an
+  eighth of the maximum number of stations, below it), the response timeout (default 30 s) and the queue of calls
   waiting for the outgoing slot (default 64, then `ErrBusy`). When a limit is
   hit, the request is refused or the connection closed, never buffered
   without bound.
@@ -558,8 +587,9 @@ if ok {
   other application code (handlers, observations), which is counted
   instead (`Stats().Lingering`), and no goroutine of the library waits for
   it. `Close` does not wait, and counts the session handler calls that
-  run. `Serve` and `ListenAndServe` then return
-  `ocpp.ErrClosed`.
+  run. Both close the connections the acceptor holds whose request has not
+  reached the handler (`Stats().PendingConnectionsClosed`). `Serve`,
+  `ListenAndServe` and `ServeWith` then return `ocpp.ErrClosed`.
 
 ## Security
 

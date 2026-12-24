@@ -92,9 +92,9 @@ type Stats struct {
 	// WithMaxStations, and its decision is ignored.
 	AuthenticationsRunning   int
 	AuthenticationsAbandoned uint64
-	// TLSHandshakesRunning is the number of TLS handshakes of Serve and
-	// ListenAndServe that have not returned, and TLSHandshakesAbandoned
-	// counts those whose connection was closed at WithHandshakeTimeout or
+	// TLSHandshakesRunning is the number of TLS handshakes of Serve,
+	// ListenAndServe and ServeWith that have not returned, and
+	// TLSHandshakesAbandoned counts those whose connection was closed at WithHandshakeTimeout or
 	// by Shutdown or Close before they ended. A tls.Config callback that
 	// ignores its context runs on, holding its place, until it returns.
 	TLSHandshakesRunning   int
@@ -104,6 +104,23 @@ type Stats struct {
 	// server awaited its answer; each is logged at Warn with its action
 	// and message ID.
 	SendsDropped uint64
+	// ConnectionsPending is the number of connections that Serve,
+	// ListenAndServe and ServeWith accepted whose request has not reached
+	// the handler, TLS handshakes included (at most WithMaxStations).
+	// ConnectionsRefused counts the connections they closed at accept
+	// because WithMaxStations connections were pending or their source
+	// held its share (WithMaxStationsPerSource), and ConnectionsTimedOut
+	// those they closed because their request had not reached the handler
+	// within WithHandshakeTimeout of their accept. PendingConnectionsClosed
+	// counts the pending connections that Shutdown or Close closed.
+	ConnectionsPending       int
+	ConnectionsRefused       uint64
+	ConnectionsTimedOut      uint64
+	PendingConnectionsClosed uint64
+	// SourceShareRefused counts the requests refused with HTTP 503 because
+	// their source held its share (WithMaxStationsPerSource) of requests
+	// and sessions.
+	SourceShareRefused uint64
 }
 
 // Stats returns the server's counts. It calls no application code.
@@ -130,8 +147,13 @@ func (s *Server) Stats() Stats {
 		DecisionsAbandoned:          s.decisionsAbandoned.Load(),
 		AuthenticationsRunning:      deciding,
 		AuthenticationsAbandoned:    s.authAbandoned.Load(),
-		TLSHandshakesRunning:        int(s.tlsRunning.Load()),
-		TLSHandshakesAbandoned:      s.tlsAbandoned.Load(),
+		TLSHandshakesRunning:        int(s.accept.tlsRunning.Load()),
+		TLSHandshakesAbandoned:      s.accept.tlsAbandoned.Load(),
 		SendsDropped:                s.sendsDropped.Load(),
+		ConnectionsPending:          int(s.accept.pending.Load()),
+		ConnectionsRefused:          s.accept.refused.Load(),
+		ConnectionsTimedOut:         s.accept.timedOut.Load(),
+		PendingConnectionsClosed:    s.accept.closedPending.Load(),
+		SourceShareRefused:          s.sourceRefused.Load(),
 	}
 }

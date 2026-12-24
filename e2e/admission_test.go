@@ -24,6 +24,13 @@ import (
 // pipeCSMS serves a Server on a pipeListener until the test ends.
 func pipeCSMS(t *testing.T, opts ...server.Option) *pipeListener {
 	t.Helper()
+	_, ln := pipeServer(t, opts...)
+	return ln
+}
+
+// pipeServer is pipeCSMS that returns the server too.
+func pipeServer(t *testing.T, opts ...server.Option) (*server.Server, *pipeListener) {
+	t.Helper()
 	srv, err := server.New(opts...)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -41,7 +48,7 @@ func pipeCSMS(t *testing.T, opts ...server.Option) *pipeListener {
 			t.Errorf("Serve: %v", err)
 		}
 	})
-	return ln
+	return srv, ln
 }
 
 // client returns an HTTP client whose connections reach l from ip.
@@ -153,7 +160,8 @@ func TestAuthenticatorBudget(t *testing.T) {
 			t.Fatalf("Connect of a late decision: %v, want HTTP 503", err)
 		}
 	}
-	after := from("AFTER", "10.0.7.1")
+	// Another source than FIRST's, whose share (one) its session holds.
+	after := from("AFTER", "10.0.7.2")
 	connect(t, after)
 }
 

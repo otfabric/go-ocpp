@@ -61,7 +61,11 @@ var (
 	// connection being admitted (HTTP 409).
 	ErrAlreadyConnected = errors.New("ocpp: station already connected")
 	// ErrStationLimit: WithMaxStations sessions exist, or WithMaxStations
-	// stations wait for the Authenticator (HTTP 503).
+	// stations wait for the Authenticator (HTTP 503), or the request's
+	// source holds its share (WithMaxStationsPerSource; HTTP 503). It is
+	// also the error reported for a connection that Serve, ListenAndServe
+	// or ServeWith closed at accept, past the budget of connections that
+	// wait for their request or past its source's share.
 	ErrStationLimit = errors.New("ocpp: station limit reached")
 )
 
@@ -75,16 +79,19 @@ type Server struct {
 	sessions  map[string]*Session
 	admitting int            // connections past the checks, not yet registered
 	inFlight  map[string]int // the same, by identity
-	// deciding counts the requests whose Authenticator has not returned,
-	// and decidingBy the same by source (sourceOf). A unit of each is taken
-	// before the Authenticator runs and released when it returns, also by
-	// panic or runtime.Goexit; at WithMaxStations, or at a source's share
-	// of it, a request is refused with HTTP 503 before the Authenticator
-	// is asked.
-	deciding   int
-	decidingBy map[string]int
-	closing    bool
-	listeners  []*http.Server
+	// deciding counts the requests whose Authenticator has not returned. A
+	// unit is taken before the Authenticator runs and released when it
+	// returns, also by panic or runtime.Goexit; at WithMaxStations a
+	// request is refused with HTTP 503 before the Authenticator is asked.
+	deciding int
+	// heldBy counts, by source (sourceOf), the requests in ServeHTTP, the
+	// Authenticator's calls that outlive their request, and the sessions, from the start of the admission until the session is
+	// released (its application code has returned, also after it ended
+	// or was replaced). At the share (WithMaxStationsPerSource) a request
+	// is refused with HTTP 503 before the Authenticator is asked.
+	heldBy    map[string]int
+	closing   bool
+	listeners []*http.Server
 	// active counts the ServeHTTP goroutines in the library's part of their
 	// work (admission, and the wait for a session's connection to close),
 	// which Shutdown waits for; not while they run onConnect or
@@ -118,8 +125,10 @@ type Server struct {
 	// The counts of Stats that the engine, the TLS handshakes and the
 	// Authenticator's requests keep (Stats documents each).
 	decisionTimeouts, decisionsAbandoned, dispatchAbandoned, sendsDropped atomic.Uint64
-	authAbandoned, tlsAbandoned                                           atomic.Uint64
-	tlsRunning                                                            atomic.Int64
+	authAbandoned, sourceRefused                                          atomic.Uint64
+	// accept is kept by the acceptors of Serve, ListenAndServe and
+	// ServeWith.
+	accept acceptCounts
 }
 
 // New returns a Server.
@@ -156,8 +165,29 @@ func New(opts ...Option) (*Server, error) {
 	if o.maxStations <= 0 {
 		o.maxStations = DefaultMaxStations
 	}
+	switch n := o.share; {
+	case n < 0:
+		return nil, fmt.Errorf("%w: WithMaxStationsPerSource(%d) is negative", ocpp.ErrInvalidOption, n)
+	case n == 0:
+		o.share = defaultShare(o.maxStations)
+	case n > 1 && n >= o.maxStations:
+		// A source must not be able to take every place; with a total of
+		// one, its one place is the whole.
+		return nil, fmt.Errorf("%w: WithMaxStationsPerSource(%d) is not below WithMaxStations (%d)", ocpp.ErrInvalidOption, n, o.maxStations)
+	}
 	if o.handshakeTimeout <= 0 {
 		o.handshakeTimeout = DefaultHandshakeTimeout
+	}
+	ka, err := keepAliveOption(&o)
+	if err != nil {
+		return nil, err
+	}
+	o.keepAlive = ka
+	if o.writeTimeout <= 0 {
+		o.writeTimeout = engine.DefaultWriteTimeout
+	}
+	if o.writeTimeout > DeadPeerBound {
+		return nil, fmt.Errorf("%w: WithWriteTimeout(%s) is above DeadPeerBound (%s)", ocpp.ErrInvalidOption, o.writeTimeout, DeadPeerBound)
 	}
 	if o.responseTimeout <= 0 {
 		o.responseTimeout = DefaultResponseTimeout
@@ -216,7 +246,7 @@ func New(opts ...Option) (*Server, error) {
 		hooks.CheckSendDispatcher(d, log)
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
-	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, decidingBy: map[string]int{}, inHandler: map[*Session]struct{}{},
+	return &Server{o: o, log: log, sessions: map[string]*Session{}, inFlight: map[string]int{}, heldBy: map[string]int{}, inHandler: map[*Session]struct{}{},
 		obs: q, after: engine.NewLimit(o.maxAfterResponse, shareOf(o.maxAfterResponse)), decisions: engine.NewLimit(o.maxStations, shareOf(o.maxStations)),
 		closeCtx: closeCtx, closeCancel: closeCancel}, nil
 }
@@ -301,11 +331,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			early(info, "origin"))
 		return
 	}
+	// From here the request counts against its source's share until it
+	// ends without a session, its session is released, or, when it stopped
+	// waiting for the Authenticator first, the Authenticator returns.
+	src := sourceOf(r.RemoteAddr)
+	if !s.holdSource(w, log, info, src) {
+		return
+	}
+	held := true
+	defer func() {
+		if held {
+			s.mu.Lock()
+			s.releaseSourceLocked(src)
+			s.mu.Unlock()
+		}
+	}()
 	if s.o.auth != nil {
 		if !s.reserveDecision(w, log, info) {
 			return
 		}
-		if res := s.authenticate(r, id, info, log); res.outcome != ocpp.DecisionAllowed {
+		res, running := s.authenticate(r, id, src, info, log)
+		held = !running
+		if res.outcome != ocpp.DecisionAllowed {
 			if res.basic {
 				w.Header().Set("WWW-Authenticate", `Basic realm="OCPP", charset="UTF-8"`)
 			}
@@ -371,8 +418,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The session holds the source's place until it is released, a
+	// replacement too: the session it replaces keeps its own source's.
 	sess := &Session{srv: s, id: id, version: v, remote: r.RemoteAddr, sessionID: engine.NewUUID(), connectedAt: time.Now(), tls: r.TLS,
-		compression: conn.Compression(), holds: 2}
+		compression: conn.Compression(), holds: 2, src: src}
+	held = false
 	info.SessionID = sess.sessionID
 	info.Compression = sess.compression
 	sess.ep = engine.New(conn, engine.Config{
@@ -384,6 +434,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Limits:             ocppj.Limits{MaxFrameSize: s.o.maxMessageSize},
 		WriteTimeout:       s.o.writeTimeout,
 		PingInterval:       s.o.pingInterval,
+		PongTimeout:        min(s.o.pingInterval, s.o.writeTimeout),
 		MaxBadMessages:     s.o.maxBadMessages,
 		IncomingRate:       s.o.incomingRate,
 		IncomingBurst:      s.o.incomingBurst,
@@ -449,7 +500,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	if old != nil {
 		log.Info("session replaced", "old_session_id", old.sessionID)
-		old.ep.CloseWith(ErrReplaced, transport.StatusPolicy, "replaced by a new connection")
+		// Closed at once; the closing handshake is cut short at
+		// ReplacedDrain, whatever the station does.
+		old.ep.CloseWithin(ErrReplaced, transport.StatusPolicy, "replaced by a new connection", ReplacedDrain)
 	}
 
 	s.o.metrics.OnConnect(info)
@@ -614,11 +667,39 @@ func (s *Server) release(sess *Session) {
 	s.releaseLocked(sess)
 }
 
-// releaseLocked is release with s.mu held.
+// releaseLocked is release with s.mu held. The second gives back the
+// session's place in its source's share.
 func (s *Server) releaseLocked(sess *Session) {
-	if sess.holds--; sess.holds == 0 && sess.lingering {
-		sess.lingering = false
-		s.lingering--
+	if sess.holds--; sess.holds == 0 {
+		s.releaseSourceLocked(sess.src)
+		if sess.lingering {
+			sess.lingering = false
+			s.lingering--
+		}
+	}
+}
+
+// holdSource takes a place of the share of src for the request, or
+// refuses it with HTTP 503 at once when src already holds its share.
+func (s *Server) holdSource(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo, src string) bool {
+	s.mu.Lock()
+	if n := s.heldBy[src]; n >= s.o.share {
+		s.mu.Unlock()
+		s.sourceRefused.Add(1)
+		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
+			fmt.Errorf("%w: %d connections from %s", ErrStationLimit, n, src), early(info, "busy"))
+		return false
+	}
+	s.heldBy[src]++
+	s.mu.Unlock()
+	return true
+}
+
+// releaseSourceLocked gives back a place of the share of src. s.mu is
+// held.
+func (s *Server) releaseSourceLocked(src string) {
+	if s.heldBy[src]--; s.heldBy[src] <= 0 {
+		delete(s.heldBy, src)
 	}
 }
 
@@ -643,10 +724,13 @@ type pendingAuth struct {
 
 // authenticate asks the Authenticator about the station's request and
 // reports the decision to the decision observer. It returns how the
-// decision ended and, unless the station is allowed, how to refuse it.
+// decision ended and, unless the station is allowed, how to refuse it, and
+// whether the Authenticator still runs: runAuthenticator then gives back
+// the request's place in the share of src, and the caller does not.
 //
 // The Authenticator runs on a goroutine of its own, holding the unit of
-// reserveDecision until it returns, however it returns. The request waits
+// reserveDecision, and its source's place (holdSource) once the request
+// has stopped waiting, until it returns, however it returns. The request waits
 // for it at most WithHandshakeTimeout, and not past the start of Shutdown
 // or Close, or the end of the request: then the station is refused with
 // HTTP 503 (DecisionTimedOut, or DecisionEnded) without waiting any more,
@@ -657,7 +741,7 @@ type pendingAuth struct {
 // runtime.Goexit refuses (DecisionFailed, HTTP 500); so does a refusal
 // whose error panics or calls runtime.Goexit while the server reads it
 // (errors.Is and errors.As, for its status).
-func (s *Server) authenticate(r *http.Request, id string, info ocpp.ConnInfo, log *slog.Logger) authResult {
+func (s *Server) authenticate(r *http.Request, id, src string, info ocpp.ConnInfo, log *slog.Logger) (res authResult, running bool) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), s.o.handshakeTimeout)
 	defer cancel()
@@ -670,7 +754,7 @@ func (s *Server) authenticate(r *http.Request, id string, info ocpp.ConnInfo, lo
 	}
 	p := &pendingAuth{}
 	decided := make(chan struct{})
-	go s.runAuthenticator(ctx, req, log, p, decided)
+	go s.runAuthenticator(ctx, req, src, log, p, decided)
 	select {
 	case <-decided:
 	case <-ctx.Done():
@@ -681,7 +765,6 @@ func (s *Server) authenticate(r *http.Request, id string, info ocpp.ConnInfo, lo
 		p.gone = true
 	}
 	p.mu.Unlock()
-	var res authResult
 	switch {
 	// closeCtx is read itself: the AfterFunc that cancels ctx when it ends
 	// runs on a goroutine of its own, so ctx may not have ended yet when an
@@ -698,7 +781,7 @@ func (s *Server) authenticate(r *http.Request, id string, info ocpp.ConnInfo, lo
 	if o := s.o.decisionObserver; o != nil {
 		o(ocpp.Decision{Info: ocpp.CallInfo{ConnInfo: info}, Outcome: res.outcome, Err: res.err, Duration: time.Since(start)})
 	}
-	return res
+	return res, got == nil
 }
 
 // notDecided is the refusal of a request whose wait for the Authenticator
@@ -724,8 +807,9 @@ func (s *Server) notDecided(r *http.Request) authResult {
 
 // runAuthenticator calls the Authenticator for req and records its
 // decision in p, on a goroutine of its own. The unit of reserveDecision is
-// released when it returns, however it returns.
-func (s *Server) runAuthenticator(ctx context.Context, req ConnectRequest, log *slog.Logger, p *pendingAuth, decided chan struct{}) {
+// released when it returns, however it returns, and so is the request's
+// place in the share of src when the request no longer waits.
+func (s *Server) runAuthenticator(ctx context.Context, req ConnectRequest, src string, log *slog.Logger, p *pendingAuth, decided chan struct{}) {
 	var res authResult
 	returned := false
 	defer func() {
@@ -736,13 +820,16 @@ func (s *Server) runAuthenticator(ctx context.Context, req ConnectRequest, log *
 			log.Error("authenticator did not return normally (runtime.Goexit); refused")
 			res = authFailed(fmt.Errorf("%w: runtime.Goexit", ocpp.ErrHandlerPanic))
 		}
-		s.releaseDecision(req.RemoteAddr)
+		s.releaseDecision()
 		p.mu.Lock()
 		p.res = &res
 		gone := p.gone
 		p.mu.Unlock()
 		close(decided)
 		if gone {
+			s.mu.Lock()
+			s.releaseSourceLocked(src)
+			s.mu.Unlock()
 			log.Warn("authenticator decided after the station was refused; ignored", "outcome", res.outcome.String())
 		}
 	}()
@@ -779,11 +866,11 @@ func authFailed(err error) authResult {
 
 // reserveDecision takes one unit of the Authenticator's budget for the
 // request, or refuses it with HTTP 503 at once: when the server is closing,
-// when WithMaxStations requests already wait for the Authenticator, or when
-// the request's source (sourceOf its RemoteAddr) already has its share of
-// them (shareOf). runAuthenticator releases the unit.
+// or when WithMaxStations requests already wait for the Authenticator. A
+// source has no more of them than its share: the request holds its place
+// already (holdSource), and a call that outlives it keeps that place.
+// runAuthenticator releases the unit.
 func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info ocpp.ConnInfo) bool {
-	src := sourceOf(info.RemoteAddr)
 	s.mu.Lock()
 	switch {
 	case s.closing:
@@ -796,28 +883,16 @@ func (s *Server) reserveDecision(w http.ResponseWriter, log *slog.Logger, info o
 		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
 			fmt.Errorf("%w: %d authentications in progress", ErrStationLimit, n), early(info, "busy"))
 		return false
-	case s.decidingBy[src] >= shareOf(s.o.maxStations):
-		n := s.decidingBy[src]
-		s.mu.Unlock()
-		s.refuse(w, log, info, http.StatusServiceUnavailable, "too many stations",
-			fmt.Errorf("%w: %d authentications in progress from %s", ErrStationLimit, n, src), early(info, "busy"))
-		return false
 	}
 	s.deciding++
-	s.decidingBy[src]++
 	s.mu.Unlock()
 	return true
 }
 
-// releaseDecision returns the unit reserveDecision took for a request from
-// remoteAddr.
-func (s *Server) releaseDecision(remoteAddr string) {
-	src := sourceOf(remoteAddr)
+// releaseDecision returns the unit reserveDecision took.
+func (s *Server) releaseDecision() {
 	s.mu.Lock()
 	s.deciding--
-	if s.decidingBy[src]--; s.decidingBy[src] <= 0 {
-		delete(s.decidingBy, src)
-	}
 	s.mu.Unlock()
 }
 
@@ -937,37 +1012,101 @@ func (s *Server) ListenAndServe(addr string) error {
 }
 
 // Serve serves stations on ln until Shutdown or Close, after which it
-// returns ocpp.ErrClosed. With WithTLS it serves TLS, and runs the TLS
-// handshakes itself: WithMaxStations handshakes at a time, of which one
-// source (an IPv4 address, or an IPv6 /64) has at most an eighth (at
-// least one); a connection past either is closed at once and reported to
-// Metrics.OnConnectFailed (ErrStationLimit). A handshake's context ends at
-// WithHandshakeTimeout, or at Shutdown or Close, and its connection is
-// closed then, also while a callback of the tls.Config (GetCertificate,
+// returns ocpp.ErrClosed. With WithTLS it serves TLS. It is ServeWith with
+// an http.Server of the library, whose handler is s.
+//
+// Every connection is counted from accept until its request reaches the
+// handler: WithMaxStations connections at a time, TLS handshakes included.
+// One source (an IPv4 address, an IPv6 /64, or, shared by all of them,
+// every connection whose remote address is not an IP address) has at most
+// its share (WithMaxStationsPerSource) of connections open, whatever they
+// are doing: in the TLS handshake, sending their request, waiting for the
+// Authenticator, as a session, or as a session that has ended while its
+// application code runs. A connection past either is closed at once,
+// counted (Stats.ConnectionsRefused) and reported to Metrics.OnConnectFailed
+// (ErrStationLimit). One deadline, WithHandshakeTimeout from accept, bounds
+// the TLS handshake and the request headers together, however slowly
+// their bytes arrive: a connection whose request has not reached the
+// handler then is closed (Stats.ConnectionsTimedOut). A TLS handshake's
+// context ends then, or at Shutdown or Close, and its connection is closed,
+// also while a callback of the tls.Config (GetCertificate,
 // VerifyPeerCertificate, ...) ignores the context; such a callback keeps
 // its place until it returns.
+//
+// Every connection from a TCP listener gets the TCP keep-alive
+// (DefaultKeepAliveIdle, DefaultKeepAliveInterval, DefaultKeepAliveCount,
+// or WithTCPKeepAlive), below TLS, and on Linux a TCP_USER_TIMEOUT of the
+// same bound, so that a station that stopped answering is noticed within
+// DeadPeerBound. A listener whose connections are not TCP (*net.TCPConn,
+// or a connection with its SetKeepAliveConfig method) relies on its own
+// transport to notice them; its connections count against their source's
+// share all the same.
 func (s *Server) Serve(ln net.Listener) error {
+	// The acceptor's deadline bounds the request headers; ReadHeaderTimeout
+	// is only a backstop behind it. IdleTimeout: a connection that is not
+	// upgraded (a request the WebSocket handshake refused) does not stay
+	// open waiting for another.
+	return s.ServeWith(&http.Server{ReadHeaderTimeout: 2 * s.o.handshakeTimeout, IdleTimeout: s.o.handshakeTimeout,
+		ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelWarn)}, ln)
+}
+
+// ServeWith serves hs, an http.Server of the application, on ln, with the
+// accounting and the TCP keep-alive of Serve: the connections it accepts
+// are counted, from accept until their request reaches hs's handler,
+// against WithMaxStations, and for as long as they are open against their
+// source's share (WithMaxStationsPerSource), and one deadline,
+// WithHandshakeTimeout from accept, bounds the TLS handshake (with
+// WithTLS) and the request headers together. It is the way for an application with an http.Server of its
+// own (its own routes, or a handler that checks a request before it
+// passes it to s) to have these bounds: s mounted as a handler in an
+// http.Server that serves a listener itself counts a connection only from
+// ServeHTTP on.
+//
+// hs.Handler is the application's; nil means s. It may be a handler that
+// passes some requests to s (a mux, a check of the path or the address):
+// a connection counts against its source's share until it is closed,
+// whichever handler answered it. With WithTLS the TLS handshake is run
+// here, with the tls.Config of WithTLS; hs.TLSConfig is not used. ServeWith
+// sets hs.ConnState to a function that follows the connections and then
+// calls the hs.ConnState it had, if any; hs must not be serving yet.
+//
+// It returns ocpp.ErrClosed after Shutdown or Close, which close hs (as
+// hs.Close does), and the connections ServeWith accepted whose request had
+// not reached the handler (Stats.PendingConnectionsClosed). Otherwise it
+// returns the error of hs.Serve.
+func (s *Server) ServeWith(hs *http.Server, ln net.Listener) error {
+	if hs == nil {
+		return fmt.Errorf("%w: ServeWith with a nil http.Server", ocpp.ErrInvalidOption)
+	}
+	var cfg *tls.Config
 	if s.o.tlsConfig != nil {
-		cfg := s.o.tlsConfig.Clone()
+		cfg = s.o.tlsConfig.Clone()
 		if cfg.MinVersion < tls.VersionTLS12 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
 		cfg.NextProtos = []string{"http/1.1"}
-		ln = newTLSAcceptor(ln, cfg, s.o.handshakeTimeout, s.o.maxStations, s.log, s.o.metrics, &s.tlsRunning, &s.tlsAbandoned)
 	}
-	// IdleTimeout: a connection that is not upgraded (a request the
-	// WebSocket handshake refused) does not stay open waiting for another.
-	hs := &http.Server{Handler: s, ReadHeaderTimeout: s.o.handshakeTimeout, IdleTimeout: s.o.handshakeTimeout, ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelWarn)}
+	if hs.Handler == nil {
+		hs.Handler = s
+	}
+	a := newAcceptor(ln, cfg, s)
+	prev := hs.ConnState
+	hs.ConnState = func(c net.Conn, st http.ConnState) {
+		a.connState(c, st)
+		if prev != nil {
+			prev(c, st)
+		}
+	}
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
-		_ = ln.Close()
+		_ = a.Close()
 		return ocpp.ErrClosed
 	}
 	s.listeners = append(s.listeners, hs)
 	s.mu.Unlock()
-	s.log.Info("listening", "addr", ln.Addr().String(), "tls", s.o.tlsConfig != nil)
-	err := hs.Serve(ln)
+	s.log.Info("listening", "addr", ln.Addr().String(), "tls", cfg != nil)
+	err := hs.Serve(a)
 	if errors.Is(err, http.ErrServerClosed) {
 		return ocpp.ErrClosed
 	}
@@ -1133,6 +1272,9 @@ type Session struct {
 	registered bool
 	holds      int
 	lingering  bool
+	// src is the source whose share the session holds until both holds
+	// are released.
+	src string
 	// abandoned is set when a Shutdown or Close stopped waiting for the
 	// call of a session handler that runs for this session
 	// (Server.abandonHandlers), and cleared when the next starts;

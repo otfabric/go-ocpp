@@ -3,6 +3,98 @@
 Behaviour changes that a minor release makes, and what an application does
 about them. Each release's full notes are in [RELEASE.md](../RELEASE.md).
 
+## v0.10.0: one share per source, from accept
+
+What changed:
+
+- `ListenAndServe`, `Serve` and the new `ServeWith` count every
+  connection from accept until its request reaches the handler: at most
+  `WithMaxStations` at a time, TLS handshakes included; past it a
+  connection is closed at once (`Stats().ConnectionsRefused`). One
+  deadline, `WithHandshakeTimeout` from accept, bounds the TLS handshake
+  and the request headers together (`Stats().ConnectionsTimedOut`).
+- One source (an IPv4 address, an IPv6 /64; every remote address that is
+  not an IP address is one source) has one share of everything it holds:
+  connections from accept until they close (when the server listens
+  itself), requests in `ServeHTTP`, waiting for the `Authenticator`
+  included, and sessions, also those that ended or were replaced while
+  their application code runs. Past it a connection is closed at accept,
+  and a request is refused with HTTP 503 before the `Authenticator`, the
+  replace policy and its body (`Stats().SourceShareRefused`). The share
+  is `WithMaxStationsPerSource`: by default 1 with one or two stations,
+  and with three or more max(2, `WithMaxStations`/8), always below the
+  total; it must be below the total when that is above one. No option
+  lets one source take every place.
+- A connection that replaces a session counts against its own source; the
+  replaced session is closed at once and gives its source's place back
+  within `ReplacedDrain` (2 s), or, while its application code still runs,
+  when that returns.
+- Every TCP connection of the server's own listener has a TCP keep-alive
+  (15 s, then 3 probes 5 s apart; on Linux also `TCP_USER_TIMEOUT`), so
+  that a station that stopped answering is noticed within `DeadPeerBound`
+  (30 s). `WithTCPKeepAlive` may only shorten it; `WithWriteTimeout` above
+  30 s is refused; a pong is awaited at most the write timeout.
+- `ErrStationLimit` texts changed; `server.Stats` gains fields.
+
+What to do:
+
+- Many stations behind one address (an OCPP 2.0.1 Local Controller, a
+  NAT, a reverse proxy in front of the CSMS): set a larger share, below
+  the total.
+
+  ```go
+  srv, err := server.New(
+  	server.WithMaxStations(2000),
+  	server.WithMaxStationsPerSource(1500),
+  	// ...
+  )
+  ```
+
+- An `http.Server` of the application in front of the `Server` (other
+  routes, a check before `ServeHTTP`): serve it with `ServeWith` to have
+  its connections counted from accept. Its `ConnState`, if set, is still
+  called.
+
+  ```go
+  mux := http.NewServeMux()
+  mux.Handle("/ocpp/", srv)
+  mux.HandleFunc("/health", health)
+  hs := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second}
+  go func() {
+  	if err := srv.ServeWith(hs, ln); !errors.Is(err, ocpp.ErrClosed) {
+  		log.Print(err)
+  	}
+  }()
+  ```
+
+  A `Server` mounted in an `http.Server` that serves its listener itself
+  counts from `ServeHTTP` on; the header phase before it is the
+  application's to bound (`ReadHeaderTimeout`, a limit on connections).
+- A `Server` behind a transport without IP remote addresses (a Unix
+  socket, an in-memory listener): all its stations are one source; size
+  the share for them, below the total.
+- With one or two stations, a station that reconnects from the same
+  address is admitted once its previous connection is detected closed
+  (within about 30 s, or sooner with a ping interval):
+
+  ```go
+  srv, err := server.New(
+  	server.WithMaxStations(2),
+  	server.WithPingInterval(10*time.Second), // notices a lost connection sooner
+  	// ...
+  )
+  ```
+
+- `WithWriteTimeout` above 30 s: lower it to `DeadPeerBound` or below.
+- A `Server` on a listener whose connections are not TCP, on OpenBSD or
+  on Windows before 10 version 1709, or one that must notice a station
+  with unacknowledged data outside Linux within a bound: set
+  `WithPingInterval(d)`, which notices a station that stopped answering
+  within about 2d on any platform.
+- Tests and tools that connect many stations from the loopback address:
+  give them a share, or distinct addresses.
+- Code that matches the text of `ErrStationLimit`: use `errors.Is`.
+
 ## v0.9.0: nothing waits for application code
 
 What changed:

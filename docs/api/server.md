@@ -14,6 +14,42 @@ A Server is an http.Handler: mount it in an application's http.Server or mux und
 
 ```go
 const (
+	// DefaultKeepAliveIdle, DefaultKeepAliveInterval and
+	// DefaultKeepAliveCount are the TCP keep-alive of every connection that
+	// ListenAndServe, Serve and ServeWith accept from a TCP listener: the
+	// first probe after 15 s without traffic, then one every 5 s, and the
+	// connection is closed after 3 unanswered (WithTCPKeepAlive may shorten
+	// them).
+	DefaultKeepAliveIdle     = 15 * time.Second
+	DefaultKeepAliveInterval = 5 * time.Second
+	DefaultKeepAliveCount    = 3
+	// DeadPeerBound is the time within which the server notices that a
+	// station on a TCP connection of its own listener stopped answering:
+	// the keep-alive above while the connection is idle, and the write
+	// deadline (WithWriteTimeout, at most DeadPeerBound) and the pong
+	// deadline (WithPingInterval) while the server writes to it. On Linux
+	// the connection's TCP_USER_TIMEOUT is set to the same keep-alive
+	// bound, so that data the station does not acknowledge is bounded too.
+	// Where the platform cannot set every keep-alive value (OpenBSD,
+	// Windows before 10 version 1709), and for unacknowledged data outside
+	// Linux, the bound is not met: WithPingInterval(d) bounds the detection
+	// at about 2d there.
+	DeadPeerBound = DefaultKeepAliveIdle + DefaultKeepAliveCount*DefaultKeepAliveInterval
+	// ReplacedDrain bounds the closing of the connection of a session that
+	// a new connection of its station replaced: the closing handshake is
+	// cut short, and the connection closed, once it has passed, whatever
+	// the station does. The session's place in its source's share is given
+	// back then, unless application code of the session (a handler,
+	// onConnect, onDisconnect) still runs: it keeps the place until it
+	// returns.
+	ReplacedDrain = 2 * time.Second
+)
+```
+
+The bounds within which the server notices a station that stopped answering, and gives back what its connection held.
+
+```go
+const (
 	DefaultMaxStations      = 10000
 	DefaultHandshakeTimeout = 10 * time.Second
 	DefaultResponseTimeout  = 30 * time.Second
@@ -46,7 +82,11 @@ var (
 	// connection being admitted (HTTP 409).
 	ErrAlreadyConnected = errors.New("ocpp: station already connected")
 	// ErrStationLimit: WithMaxStations sessions exist, or WithMaxStations
-	// stations wait for the Authenticator (HTTP 503).
+	// stations wait for the Authenticator (HTTP 503), or the request's
+	// source holds its share (WithMaxStationsPerSource; HTTP 503). It is
+	// also the error reported for a connection that Serve, ListenAndServe
+	// or ServeWith closed at accept, past the budget of connections that
+	// wait for their request or past its source's share.
 	ErrStationLimit = errors.New("ocpp: station limit reached")
 )
 ```
@@ -83,7 +123,7 @@ type Authenticator interface {
 
 Authenticator decides whether a station may connect. It runs before the WebSocket upgrade. A nil error accepts; any error refuses with HTTP 401, and the error is logged but not sent.
 
-Authenticate is called on a goroutine of its own for each station's HTTP request, for several stations at once: at most WithMaxStations at a time, an eighth of them (at least one) per source, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves, WithHandshakeTimeout after it is called, or when Shutdown or Close begins; it may block within it. The request waits for it no longer: then the station is refused with HTTP 503 (ocpp.DecisionTimedOut at the handshake timeout, ocpp.DecisionEnded otherwise), the call is counted (Stats.AuthenticationsAbandoned), and its decision, when it returns, is ignored and logged; an allow returned as the wait ends refuses too. One that does not return keeps its place in that count until it does (Stats.AuthenticationsRunning). One that panics or calls runtime.Goexit is recovered by the server, logged with its stack, and refuses (HTTP 500, DecisionFailed); so does a refusal whose error panics while the server reads it. Its place is given back when it returns, however it returns.
+Authenticate is called on a goroutine of its own for each station's HTTP request, for several stations at once: at most WithMaxStations at a time, a source's share of them (WithMaxStationsPerSource) per source, after which a station is refused with HTTP 503 without asking it. Its context ends when the station leaves, WithHandshakeTimeout after it is called, or when Shutdown or Close begins; it may block within it. The request waits for it no longer: then the station is refused with HTTP 503 (ocpp.DecisionTimedOut at the handshake timeout, ocpp.DecisionEnded otherwise), the call is counted (Stats.AuthenticationsAbandoned), and its decision, when it returns, is ignored and logged; an allow returned as the wait ends refuses too. One that does not return keeps its place in that count, and in its source's share, until it does (Stats.AuthenticationsRunning). One that panics or calls runtime.Goexit is recovered by the server, logged with its stack, and refuses (HTTP 500, DecisionFailed); so does a refusal whose error panics while the server reads it. Its place is given back when it returns, however it returns.
 
 #### func AnyOf
 
@@ -213,7 +253,7 @@ WithHandlerInterceptor wraps the handling of every CALL from a station.
 func WithHandshakeTimeout(d time.Duration) Option
 ```
 
-WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers when the server listens itself (ListenAndServe, Serve), and the context of the Authenticator and the request's wait for it, and the closing handshake with a station that offered no supported subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or negative: no value makes the wait unbounded). A connection that does not become a session is closed within it.
+WithHandshakeTimeout bounds the TLS handshake and reading the HTTP request headers together, from the connection's accept, when the server listens itself (ListenAndServe, Serve, ServeWith), and the context of the Authenticator and the request's wait for it, and the closing handshake with a station that offered no supported subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or negative: no value makes the wait unbounded). A connection that does not become a session is closed within it.
 
 #### func WithIncomingRateLimit
 
@@ -269,7 +309,17 @@ WithMaxQueuedCalls sets how many calls to one station may wait for the outgoing 
 func WithMaxStations(n int) Option
 ```
 
-WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned, an eighth of them (at least one) per source: an IPv4 address, or an IPv6 /64, of the request's RemoteAddr (behind a reverse proxy, the proxy's). Further connections are refused with HTTP 503 (ErrStationLimit). A session that has ended while its application code still runs (a handler, onConnect, onDisconnect) counts until that code returns (Stats.Lingering). It also limits the message authorizer's decisions in progress on incoming messages, an eighth of them (at least one) per station; a message over that limit is refused at once, like one whose decision timed out (ocpp.DecisionTimedOut, Stats.DecisionsRefused). When the server listens itself with WithTLS (ListenAndServe, Serve) it also limits the TLS handshakes in progress, an eighth of them (at least one) per source; see Serve.
+WithMaxStations limits the number of simultaneous sessions, and the number of stations whose Authenticator has not yet returned (DefaultMaxStations when n is zero or negative). Further connections are refused with HTTP 503 (ErrStationLimit). A session that has ended while its application code still runs (a handler, onConnect, onDisconnect) counts until that code returns (Stats.Lingering). It also limits the message authorizer's decisions in progress on incoming messages, an eighth of them (at least one) per station; a message over that limit is refused at once, like one whose decision timed out (ocpp.DecisionTimedOut, Stats.DecisionsRefused). When the server listens itself (ListenAndServe, Serve, ServeWith) it also limits the connections whose request has not reached the handler, TLS handshakes included; see Serve. One source has at most its share of all of these: see WithMaxStationsPerSource.
+
+#### func WithMaxStationsPerSource
+
+```go
+func WithMaxStationsPerSource(n int) Option
+```
+
+WithMaxStationsPerSource limits what one source may hold at once to n: its requests in ServeHTTP (waiting for the Authenticator included), the Authenticator's calls that outlive their request until they return, and its sessions, also a session that has ended or was replaced while its application code still runs (Stats.Lingering), and, when the server listens itself (ListenAndServe, Serve, ServeWith), its connections from accept until they are closed, whatever they are doing. A source is the IPv4 address of the request's RemoteAddr (an IPv4-mapped IPv6 address is its IPv4 address), or its IPv6 /64; every RemoteAddr that is not an IP address is one source, shared by all of them. Behind a reverse proxy the source is the proxy's. Past the share a request is refused with HTTP 503 before the Authenticator is asked, and a connection is closed at accept (ErrStationLimit). Authenticated stations have no other share: a connection that replaces a session (ReplaceExisting) counts against its own source, and the session it replaces against the replaced one's until it is released: its connection is closed at once, and within ReplacedDrain, and its place is given back then, or, while application code of it still runs, when that returns.
+
+Zero means the default: one with one or two stations, and with three or more max(2, WithMaxStations/8), always below the total. With a share of one, a station that reconnects from the address of its open session is admitted once its previous connection is noticed closed (within DeadPeerBound on the server's own TCP listener, or sooner with WithPingInterval). n must be below WithMaxStations when that is above one (a total of one allows a share of one), and not negative, or New returns ocpp.ErrInvalidOption: no value lets one source take every place. Sites with more stations behind one address (an OCPP 2.0.1 Local Controller, a NAT) need a larger share.
 
 #### func WithMessageAuthorizer
 
@@ -301,7 +351,7 @@ WithOriginPatterns lets browsers on other origins connect, by host pattern (path
 func WithPingInterval(d time.Duration) Option
 ```
 
-WithPingInterval makes the server send a WebSocket ping to every station every d, and treat a connection as lost when the pong does not arrive within d. Stations usually ping (WebSocketPingInterval); a CSMS that pings too notices half-open connections from its side. Zero (the default) sends no pings.
+WithPingInterval makes the server send a WebSocket ping to every station every d, and treat a connection as lost when the pong does not arrive within d or the write timeout (WithWriteTimeout), whichever is shorter. Stations usually ping (WebSocketPingInterval); a CSMS that pings too notices half-open connections from its side. Zero (the default) sends no pings.
 
 A pong is read only while the connection is read. Reading waits while the queue of a station's incoming CALLs and SENDs is full (16 messages, behind a handler that is slower than the station sends, as a burst of OCPP 2.1 SENDs can be, or behind WithIncomingRateLimit), unless a CALL of the server awaits its answer: a ping sent while reading waits is not counted, and the next one goes out d later. A connection that is half open is then noticed once reading goes on.
 
@@ -329,15 +379,23 @@ func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, er
 
 WithSessionHandler sets functions called when a session starts and when it ends (with nil after a local Close or Shutdown, ErrReplaced when a new connection of the station replaced it, or the cause). onConnect runs after the connection is registered, while the station may already be sending; onDisconnect runs after the connection has closed and the session is removed. Either may be nil. Both run on the goroutine of the HTTP request that carried the station's handshake, onDisconnect after onConnect has returned. Neither holds up the server: the session is removed, and its end observed, when its connection closes, whether or not onConnect has returned. Shutdown waits for both within its context and the response timeout, and counts a call it stops waiting for (Stats.SessionHandlersAbandoned). A session whose onConnect or onDisconnect still runs after it has ended still counts against WithMaxStations (Stats.Lingering). An onConnect or onDisconnect that does not return normally is recovered and logged with its stack; after onConnect the session goes on.
 
+#### func WithTCPKeepAlive
+
+```go
+func WithTCPKeepAlive(cfg net.KeepAliveConfig) Option
+```
+
+WithTCPKeepAlive sets the TCP keep-alive of the connections that ListenAndServe, Serve and ServeWith accept from a TCP listener. It may only shorten the default: cfg must have Enable set, and Idle, Interval and Count above zero and at most DefaultKeepAliveIdle, DefaultKeepAliveInterval and DefaultKeepAliveCount, or New returns ocpp.ErrInvalidOption; no value turns the keep-alive off or makes the detection slower than DeadPeerBound.
+
 #### func WithTLS
 
 ```go
 func WithTLS(cfg *tls.Config) Option
 ```
 
-WithTLS makes ListenAndServe and Serve use TLS (security profiles 2 and 3; for profile 3 set ClientAuth and ClientCAs). They run the TLS handshakes themselves, counted and with a deadline (see Serve), so the callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run within that bound. MinVersion is raised to TLS 1.2 if it is lower.
+WithTLS makes ListenAndServe, Serve and ServeWith use TLS (security profiles 2 and 3; for profile 3 set ClientAuth and ClientCAs). They run the TLS handshakes themselves, counted and with a deadline (see Serve), so the callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run within that bound. MinVersion is raised to TLS 1.2 if it is lower.
 
-WithTLS has no effect when the Server is mounted in an http.Server of the application: the TLS handshake is then the application's, and neither this server's budget nor its deadline applies to it or to the callbacks of the application's tls.Config.
+WithTLS has no effect when the Server is mounted in an http.Server of the application that serves its listener itself: the TLS handshake is then the application's, and neither this server's budget nor its deadline applies to it or to the callbacks of the application's tls.Config. ServeWith serves the application's http.Server with them.
 
 #### func WithWriteTimeout
 
@@ -345,7 +403,7 @@ WithTLS has no effect when the Server is mounted in an http.Server of the applic
 func WithWriteTimeout(d time.Duration) Option
 ```
 
-WithWriteTimeout bounds writing one message to a station. A station that stops reading makes the write fail, and its connection is closed as lost. Default 10 s.
+WithWriteTimeout bounds writing one message to a station, and waiting for the pong of a ping (WithPingInterval). A station that stops reading makes the write fail, and its connection is closed as lost. Default 10 s (zero or negative); New refuses a value above DeadPeerBound (ocpp.ErrInvalidOption).
 
 #### func WithoutAuthentication
 
@@ -431,12 +489,16 @@ type Server struct {
 
 	// connections past the checks, not yet registered
 	// the same, by identity
-	// deciding counts the requests whose Authenticator has not returned,
-	// and decidingBy the same by source (sourceOf). A unit of each is taken
-	// before the Authenticator runs and released when it returns, also by
-	// panic or runtime.Goexit; at WithMaxStations, or at a source's share
-	// of it, a request is refused with HTTP 503 before the Authenticator
-	// is asked.
+	// deciding counts the requests whose Authenticator has not returned. A
+	// unit is taken before the Authenticator runs and released when it
+	// returns, also by panic or runtime.Goexit; at WithMaxStations a
+	// request is refused with HTTP 503 before the Authenticator is asked.
+
+	// heldBy counts, by source (sourceOf), the requests in ServeHTTP, the
+	// Authenticator's calls that outlive their request, and the sessions, from the start of the admission until the session is
+	// released (its application code has returned, also after it ended
+	// or was replaced). At the share (WithMaxStationsPerSource) a request
+	// is refused with HTTP 503 before the Authenticator is asked.
 
 	// active counts the ServeHTTP goroutines in the library's part of their
 	// work (admission, and the wait for a session's connection to close),
@@ -467,6 +529,9 @@ type Server struct {
 
 	// The counts of Stats that the engine, the TLS handshakes and the
 	// Authenticator's requests keep (Stats documents each).
+
+	// accept is kept by the acceptors of Serve, ListenAndServe and
+	// ServeWith.
 
 }
 ```
@@ -505,7 +570,11 @@ ListenAndServe listens on addr and serves stations until Shutdown or Close, afte
 func (s *Server) Serve(ln net.Listener) error
 ```
 
-Serve serves stations on ln until Shutdown or Close, after which it returns ocpp.ErrClosed. With WithTLS it serves TLS, and runs the TLS handshakes itself: WithMaxStations handshakes at a time, of which one source (an IPv4 address, or an IPv6 /64) has at most an eighth (at least one); a connection past either is closed at once and reported to Metrics.OnConnectFailed (ErrStationLimit). A handshake's context ends at WithHandshakeTimeout, or at Shutdown or Close, and its connection is closed then, also while a callback of the tls.Config (GetCertificate, VerifyPeerCertificate, ...) ignores the context; such a callback keeps its place until it returns.
+Serve serves stations on ln until Shutdown or Close, after which it returns ocpp.ErrClosed. With WithTLS it serves TLS. It is ServeWith with an http.Server of the library, whose handler is s.
+
+Every connection is counted from accept until its request reaches the handler: WithMaxStations connections at a time, TLS handshakes included. One source (an IPv4 address, an IPv6 /64, or, shared by all of them, every connection whose remote address is not an IP address) has at most its share (WithMaxStationsPerSource) of connections open, whatever they are doing: in the TLS handshake, sending their request, waiting for the Authenticator, as a session, or as a session that has ended while its application code runs. A connection past either is closed at once, counted (Stats.ConnectionsRefused) and reported to Metrics.OnConnectFailed (ErrStationLimit). One deadline, WithHandshakeTimeout from accept, bounds the TLS handshake and the request headers together, however slowly their bytes arrive: a connection whose request has not reached the handler then is closed (Stats.ConnectionsTimedOut). A TLS handshake's context ends then, or at Shutdown or Close, and its connection is closed, also while a callback of the tls.Config (GetCertificate, VerifyPeerCertificate, ...) ignores the context; such a callback keeps its place until it returns.
+
+Every connection from a TCP listener gets the TCP keep-alive (DefaultKeepAliveIdle, DefaultKeepAliveInterval, DefaultKeepAliveCount, or WithTCPKeepAlive), below TLS, and on Linux a TCP\_USER\_TIMEOUT of the same bound, so that a station that stopped answering is noticed within DeadPeerBound. A listener whose connections are not TCP (\*net.TCPConn, or a connection with its SetKeepAliveConfig method) relies on its own transport to notice them; its connections count against their source's share all the same.
 
 #### func (Server) ServeHTTP
 
@@ -516,6 +585,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request)
 ServeHTTP accepts one station's WebSocket connection and serves it until it ends. Before the upgrade it authenticates and applies the limits; a refusal is an HTTP error response, reported to Metrics.OnConnectFailed with an error that says why (ErrInvalidIdentity, ErrOriginRefused, ErrNotAuthenticated, ErrAlreadyConnected, ErrStationLimit, and others below). A station that offers no supported subprotocol gets a completed handshake without one, and the connection is closed at once (OCPP-J 1.6 §3.1.2; 2.x Part 4 §3.2), within WithHandshakeTimeout.
 
 Nothing more is read of a request that is refused: the connection is closed once the refusal is written, also when the station announced a request body it does not send.
+
+#### func (Server) ServeWith
+
+```go
+func (s *Server) ServeWith(hs *http.Server, ln net.Listener) error
+```
+
+ServeWith serves hs, an http.Server of the application, on ln, with the accounting and the TCP keep-alive of Serve: the connections it accepts are counted, from accept until their request reaches hs's handler, against WithMaxStations, and for as long as they are open against their source's share (WithMaxStationsPerSource), and one deadline, WithHandshakeTimeout from accept, bounds the TLS handshake (with WithTLS) and the request headers together. It is the way for an application with an http.Server of its own (its own routes, or a handler that checks a request before it passes it to s) to have these bounds: s mounted as a handler in an http.Server that serves a listener itself counts a connection only from ServeHTTP on.
+
+hs.Handler is the application's; nil means s. It may be a handler that passes some requests to s (a mux, a check of the path or the address): a connection counts against its source's share until it is closed, whichever handler answered it. With WithTLS the TLS handshake is run here, with the tls.Config of WithTLS; hs.TLSConfig is not used. ServeWith sets hs.ConnState to a function that follows the connections and then calls the hs.ConnState it had, if any; hs must not be serving yet.
+
+It returns ocpp.ErrClosed after Shutdown or Close, which close hs (as hs.Close does), and the connections ServeWith accepted whose request had not reached the handler (Stats.PendingConnectionsClosed). Otherwise it returns the error of hs.Serve.
 
 #### func (Server) Shutdown
 
@@ -570,6 +651,9 @@ type Session struct {
 
 	// registered, holds and lingering are guarded by srv.mu
 	// (Server.closed, Server.release).
+
+	// src is the source whose share the session holds until both holds
+	// are released.
 
 	// abandoned is set when a Shutdown or Close stopped waiting for the
 	// call of a session handler that runs for this session
@@ -780,9 +864,9 @@ type Stats struct {
 	// WithMaxStations, and its decision is ignored.
 	AuthenticationsRunning   int
 	AuthenticationsAbandoned uint64
-	// TLSHandshakesRunning is the number of TLS handshakes of Serve and
-	// ListenAndServe that have not returned, and TLSHandshakesAbandoned
-	// counts those whose connection was closed at WithHandshakeTimeout or
+	// TLSHandshakesRunning is the number of TLS handshakes of Serve,
+	// ListenAndServe and ServeWith that have not returned, and
+	// TLSHandshakesAbandoned counts those whose connection was closed at WithHandshakeTimeout or
 	// by Shutdown or Close before they ended. A tls.Config callback that
 	// ignores its context runs on, holding its place, until it returns.
 	TLSHandshakesRunning   int
@@ -792,6 +876,23 @@ type Stats struct {
 	// server awaited its answer; each is logged at Warn with its action
 	// and message ID.
 	SendsDropped uint64
+	// ConnectionsPending is the number of connections that Serve,
+	// ListenAndServe and ServeWith accepted whose request has not reached
+	// the handler, TLS handshakes included (at most WithMaxStations).
+	// ConnectionsRefused counts the connections they closed at accept
+	// because WithMaxStations connections were pending or their source
+	// held its share (WithMaxStationsPerSource), and ConnectionsTimedOut
+	// those they closed because their request had not reached the handler
+	// within WithHandshakeTimeout of their accept. PendingConnectionsClosed
+	// counts the pending connections that Shutdown or Close closed.
+	ConnectionsPending       int
+	ConnectionsRefused       uint64
+	ConnectionsTimedOut      uint64
+	PendingConnectionsClosed uint64
+	// SourceShareRefused counts the requests refused with HTTP 503 because
+	// their source held its share (WithMaxStationsPerSource) of requests
+	// and sessions.
+	SourceShareRefused uint64
 }
 ```
 

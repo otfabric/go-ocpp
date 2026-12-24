@@ -331,7 +331,9 @@ func TestRejectNewRace(t *testing.T) {
 	noLeak(t)
 	var replaced atomic.Int32
 	srv, base := csms(t, nil, server.WithHandler(ocpp.V16, ocpp.DispatcherFunc(echo)), server.WithoutAuthentication(),
-		server.WithReplacePolicy(server.RejectNew), server.WithMaxStations(5),
+		// All twelve come from the loopback address: its share has room
+		// for all of them, below the total.
+		server.WithReplacePolicy(server.RejectNew), server.WithMaxStations(16), server.WithMaxStationsPerSource(12),
 		server.WithSessionHandler(nil, func(s *server.Session, err error) {
 			if errors.Is(err, server.ErrReplaced) {
 				replaced.Add(1)

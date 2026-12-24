@@ -177,12 +177,31 @@ For both:
   identity, `SessionID` is the library's, `RemoteAddr` is the network
   peer's (a proxy's, behind one) and proves nothing.
 - Admission budget: at most `WithMaxStations` requests wait for the
-  authenticator, and one source (an IPv4 address, or an IPv6 /64, of the
-  network peer) at most an eighth of them; past either the request is
-  refused with HTTP 503 without asking. Behind a reverse proxy the source
-  is the proxy, so the share then limits all stations behind it together:
-  the application should limit per client in the proxy, in front of the
-  server.
+  authenticator. One source (an IPv4 address, or an IPv6 /64, of the
+  network peer; every peer address that is not an IP address is one
+  source) holds at most its share (`WithMaxStationsPerSource`; by default
+  1 with one or two stations and max(2, `WithMaxStations`/8) with more,
+  always below the total when it is above one)
+  of the requests and sessions together, whether its stations are
+  authenticated or not (`WithoutAuthentication` included); past either the
+  request is refused with HTTP 503 without asking. A connection that
+  replaces a session counts against its own source; a call of the
+  authenticator that outlives its request keeps its source's place until it
+  returns; the replaced session
+  is closed at once and keeps its place for at most `ReplacedDrain` (2 s)
+  after it, whatever its station does, or for as long as its application
+  code runs. Every TCP connection of the server's own listener has a TCP
+  keep-alive (and, on Linux, `TCP_USER_TIMEOUT`) that notices a station
+  that stopped answering within `DeadPeerBound` (30 s) on most platforms
+  (see [LIMITATIONS.md](LIMITATIONS.md); `WithPingInterval` bounds it
+  where that is not met); writes and pongs have deadlines within it. On the server's own
+  listener (`ListenAndServe`, `Serve`, `ServeWith`) the share covers every
+  connection from accept until it closes, TLS handshake and request
+  headers included, and at most `WithMaxStations` connections wait for
+  their request, within one deadline from accept. Behind a reverse proxy
+  the source is the proxy, so the share then limits all stations behind it
+  together: the application should limit per client in the proxy, in
+  front of the server, and configure a share for the proxy.
 - Goroutine and holds: the authenticator runs on a goroutine of its own,
   with a context derived from the request's that also ends at the
   handshake timeout and at `Shutdown` or `Close`, holding no lock of the
@@ -213,9 +232,12 @@ the next message on.
   in the authenticator that the client certificate belongs to the identity
   in the URL (`ConnectRequest.TLS.PeerCertificates`); the TLS handshake only
   proves that the certificate is trusted.
-- When the server is mounted in an application's `http.Server`, that server
-  does the TLS: set its `TLSConfig` (`ClientAuth`, `ClientCAs` for profile 3)
-  and `ReadHeaderTimeout`.
+- When the server is mounted in an application's `http.Server` that serves
+  its listener itself, that server does the TLS: set its `TLSConfig`
+  (`ClientAuth`, `ClientCAs` for profile 3) and `ReadHeaderTimeout`, and
+  nothing of the library counts its connections before `ServeHTTP`. Serve
+  it with `Server.ServeWith` instead to have them counted and bounded as on
+  the server's own listener.
 - Certificate rotation: supply a `tls.Config` with `GetCertificate`
   (server), `GetClientCertificate` (client) or `GetConfigForClient`. The
   library keeps no certificates of its own.

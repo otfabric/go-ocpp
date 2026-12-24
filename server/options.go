@@ -5,6 +5,7 @@ package server
 import (
 	"crypto/tls"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/otfabric/go-ocpp"
@@ -46,6 +47,9 @@ type options struct {
 	onConnect          func(*Session)
 	onDisconnect       func(*Session, error)
 	maxStations        int
+	share              int
+	keepAlive          net.KeepAliveConfig
+	keepAliveSet       bool
 	replace            ReplacePolicy
 	tlsConfig          *tls.Config
 	logger             *slog.Logger
@@ -114,35 +118,67 @@ func WithSessionHandler(onConnect func(*Session), onDisconnect func(*Session, er
 }
 
 // WithMaxStations limits the number of simultaneous sessions, and the
-// number of stations whose Authenticator has not yet returned, an eighth of
-// them (at least one) per source: an IPv4 address, or an IPv6 /64, of the
-// request's RemoteAddr (behind a reverse proxy, the proxy's). Further
-// connections are refused with HTTP 503 (ErrStationLimit). A session that
-// has ended while its application code still runs (a handler, onConnect,
-// onDisconnect) counts until that code returns (Stats.Lingering). It also
-// limits the message authorizer's decisions in progress on incoming
-// messages, an eighth of them (at least one) per station; a message over
-// that limit is refused at once, like one whose decision timed out
+// number of stations whose Authenticator has not yet returned
+// (DefaultMaxStations when n is zero or negative). Further connections are
+// refused with HTTP 503 (ErrStationLimit). A session that has ended while
+// its application code still runs (a handler, onConnect, onDisconnect)
+// counts until that code returns (Stats.Lingering). It also limits the
+// message authorizer's decisions in progress on incoming messages, an
+// eighth of them (at least one) per station; a message over that limit is
+// refused at once, like one whose decision timed out
 // (ocpp.DecisionTimedOut, Stats.DecisionsRefused). When the server
-// listens itself with WithTLS (ListenAndServe, Serve) it also limits the
-// TLS handshakes in progress, an eighth of them (at least one) per source;
-// see Serve.
+// listens itself (ListenAndServe, Serve, ServeWith) it also limits the
+// connections whose request has not reached the handler, TLS handshakes
+// included; see Serve. One source has at most its share of all of these:
+// see WithMaxStationsPerSource.
 func WithMaxStations(n int) Option { return func(o *options) { o.maxStations = n } }
+
+// WithMaxStationsPerSource limits what one source may hold at once to n:
+// its requests in ServeHTTP (waiting for the Authenticator included), the
+// Authenticator's calls that outlive their request until they return, and
+// its sessions, also a session that has ended or was replaced while its
+// application code still runs (Stats.Lingering), and, when the server
+// listens itself (ListenAndServe, Serve, ServeWith), its connections from
+// accept until they are closed, whatever they are doing. A source is the
+// IPv4 address of the request's RemoteAddr (an IPv4-mapped IPv6 address
+// is its IPv4 address), or its IPv6 /64; every RemoteAddr that is not an
+// IP address is one source, shared by all of them. Behind a reverse proxy
+// the source is the proxy's. Past the share a request is refused with
+// HTTP 503 before the Authenticator is asked, and a connection is closed
+// at accept (ErrStationLimit). Authenticated stations have no other share:
+// a connection that replaces a session (ReplaceExisting) counts against
+// its own source, and the session it replaces against the replaced one's
+// until it is released: its connection is closed at once, and within
+// ReplacedDrain, and its place is given back then, or, while application
+// code of it still runs, when that returns.
+//
+// Zero means the default: one with one or two stations, and with three or
+// more max(2, WithMaxStations/8), always below the total. With a share of
+// one, a station that reconnects from the address of its open session is
+// admitted once its previous connection is noticed closed (within
+// DeadPeerBound on the server's own TCP listener, or sooner with
+// WithPingInterval). n must be below WithMaxStations when that is above
+// one (a total of one allows a share of one), and not negative, or New
+// returns ocpp.ErrInvalidOption: no value lets one source take every
+// place. Sites with more stations behind one address (an OCPP 2.0.1 Local
+// Controller, a NAT) need a larger share.
+func WithMaxStationsPerSource(n int) Option { return func(o *options) { o.share = n } }
 
 // WithReplacePolicy sets the policy for a second connection with the same
 // identity. The default is ReplaceExisting.
 func WithReplacePolicy(p ReplacePolicy) Option { return func(o *options) { o.replace = p } }
 
-// WithTLS makes ListenAndServe and Serve use TLS (security profiles 2 and
-// 3; for profile 3 set ClientAuth and ClientCAs). They run the TLS
-// handshakes themselves, counted and with a deadline (see Serve), so the
-// callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run within
-// that bound. MinVersion is raised to TLS 1.2 if it is lower.
+// WithTLS makes ListenAndServe, Serve and ServeWith use TLS (security
+// profiles 2 and 3; for profile 3 set ClientAuth and ClientCAs). They run
+// the TLS handshakes themselves, counted and with a deadline (see Serve),
+// so the callbacks of cfg (GetCertificate, VerifyPeerCertificate, ...) run
+// within that bound. MinVersion is raised to TLS 1.2 if it is lower.
 //
 // WithTLS has no effect when the Server is mounted in an http.Server of
-// the application: the TLS handshake is then the application's, and
-// neither this server's budget nor its deadline applies to it or to the
-// callbacks of the application's tls.Config.
+// the application that serves its listener itself: the TLS handshake is
+// then the application's, and neither this server's budget nor its
+// deadline applies to it or to the callbacks of the application's
+// tls.Config. ServeWith serves the application's http.Server with them.
 func WithTLS(cfg *tls.Config) Option { return func(o *options) { o.tlsConfig = cfg } }
 
 // WithLogger sets the logger. Without it nothing is logged.
@@ -153,12 +189,13 @@ func WithLogger(l *slog.Logger) Option { return func(o *options) { o.logger = l 
 func WithMetrics(m ocpp.Metrics) Option { return func(o *options) { o.metrics = m } }
 
 // WithHandshakeTimeout bounds the TLS handshake and reading the HTTP
-// request headers when the server listens itself (ListenAndServe, Serve),
-// and the context of the Authenticator and the request's wait for it, and
-// the closing handshake with a station that offered no supported
-// subprotocol, whoever listens (DefaultHandshakeTimeout when d is zero or
-// negative: no value makes the wait unbounded). A connection that does not
-// become a session is closed within it.
+// request headers together, from the connection's accept, when the server
+// listens itself (ListenAndServe, Serve, ServeWith), and the context of the
+// Authenticator and the request's wait for it, and the closing handshake
+// with a station that offered no supported subprotocol, whoever listens
+// (DefaultHandshakeTimeout when d is zero or negative: no value makes the
+// wait unbounded). A connection that does not become a session is closed
+// within it.
 func WithHandshakeTimeout(d time.Duration) Option {
 	return func(o *options) { o.handshakeTimeout = d }
 }
@@ -179,9 +216,11 @@ func WithMaxQueuedCalls(n int) Option { return func(o *options) { o.maxQueuedCal
 // one closes the connection.
 func WithMaxMessageSize(n int) Option { return func(o *options) { o.maxMessageSize = n } }
 
-// WithWriteTimeout bounds writing one message to a station. A station
-// that stops reading makes the write fail, and its connection is closed as
-// lost. Default 10 s.
+// WithWriteTimeout bounds writing one message to a station, and waiting
+// for the pong of a ping (WithPingInterval). A station that stops reading
+// makes the write fail, and its connection is closed as lost. Default 10 s
+// (zero or negative); New refuses a value above DeadPeerBound
+// (ocpp.ErrInvalidOption).
 func WithWriteTimeout(d time.Duration) Option { return func(o *options) { o.writeTimeout = d } }
 
 // WithMaxAfterResponse limits the functions registered with
@@ -193,7 +232,7 @@ func WithMaxAfterResponse(n int) Option { return func(o *options) { o.maxAfterRe
 
 // WithPingInterval makes the server send a WebSocket ping to every station
 // every d, and treat a connection as lost when the pong does not arrive
-// within d. Stations usually ping (WebSocketPingInterval); a CSMS that
+// within d or the write timeout (WithWriteTimeout), whichever is shorter. Stations usually ping (WebSocketPingInterval); a CSMS that
 // pings too notices half-open connections from its side. Zero (the
 // default) sends no pings.
 //

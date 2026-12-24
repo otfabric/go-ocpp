@@ -226,7 +226,7 @@ func TestTLSHandshakeBudget(t *testing.T) {
 	}
 	close(failed.hold)
 	for i := range refused {
-		if err := failed.next(t, server.ErrStationLimit); i == 0 && !strings.Contains(err.Error(), "8 TLS handshakes in progress") {
+		if err := failed.next(t, server.ErrStationLimit); i == 0 && !strings.Contains(err.Error(), "8 connections wait for their request") {
 			t.Errorf("the refusal reported: %v", err)
 		}
 	}
@@ -246,7 +246,7 @@ func TestTLSHandshakeDeadlineClosesTheConnection(t *testing.T) {
 	p := newPKI(t)
 	certs := newSlowCerts(t, p)
 	failed := newRefusals()
-	_, ln, stop := serveTLS(t, certs.config(), failed, server.WithMaxStations(8), server.WithHandshakeTimeout(200*time.Millisecond))
+	_, ln, stop := serveTLS(t, certs.config(), failed, server.WithMaxStations(8), server.WithMaxStationsPerSource(1), server.WithHandshakeTimeout(200*time.Millisecond))
 
 	held := startHandshake(ln.dial(t, "10.0.3.1"), p, "slow")
 	<-certs.entered

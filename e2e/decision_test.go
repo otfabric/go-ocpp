@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"runtime"
 	"strings"
@@ -281,15 +282,22 @@ func TestObservationsThatPanic(t *testing.T) {
 }
 
 // Each refusal of a connection says why with a sentinel, and carries the
-// request's address.
+// request's address. Each station comes from a source of its own, so that
+// no source's share refuses it first.
 func TestRefusalReasons(t *testing.T) {
 	noLeak(t)
 	obs := &observed{}
-	_, base := csms(t, nil, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithMetrics(obs),
+	ln := pipeCSMS(t, server.WithHandler(ocpp.V201, ocpp.DispatcherFunc(echo)), server.WithMetrics(obs),
 		server.WithReplacePolicy(server.RejectNew), server.WithMaxStations(1),
 		server.WithAuthenticator(server.BasicAuth(func(_ context.Context, id string) (string, bool) { return "secret", true })))
+	const base = "ws://csms/ocpp/"
+	sources := 0
+	from := func(url string, opts ...client.Option) *client.Client {
+		sources++
+		return station(t, url, append(opts, client.WithHTTPClient(ln.client(fmt.Sprint("10.0.8.", sources))))...)
+	}
 	ok := []client.Option{client.WithInsecureTransport(), client.WithVersions(ocpp.V201), client.WithBasicAuth("CS1", "secret")}
-	connect(t, station(t, base+"CS1", ok...))
+	connect(t, from(base+"CS1", ok...))
 	for _, tt := range []struct {
 		url  string
 		opts []client.Option
@@ -307,7 +315,7 @@ func TestRefusalReasons(t *testing.T) {
 			opts = append(append([]client.Option(nil), opts...), client.WithHeader(tt.hdr[0], tt.hdr[1]))
 		}
 		before := len(obs.snapshot().failed)
-		if err := connectErr(station(t, tt.url, opts...), 5*time.Second); err == nil {
+		if err := connectErr(from(tt.url, opts...), 5*time.Second); err == nil {
 			t.Fatalf("%s admitted", tt.url)
 		}
 		eventually(t, "the refusal reported", func() bool { return len(obs.snapshot().failed) > before })
@@ -321,7 +329,7 @@ func TestRefusalReasons(t *testing.T) {
 	}
 	// No identity at all: refused before anything else, and reported.
 	before := len(obs.snapshot().failed)
-	resp, err := http.Get(strings.Replace(base, "ws://", "http://", 1))
+	resp, err := ln.client("10.0.8.99").Get(strings.Replace(base, "ws://", "http://", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
