@@ -13,6 +13,8 @@ the Charging Station (OCPP 1.6: Charge Point) and the CSMS (OCPP 1.6: Central
 System). Both share one RPC engine, and either side can send requests once
 connected.
 
+New to OCPP? Start with [PROTOCOL.md](PROTOCOL.md).
+
 > **Status: Phase 7 of 8 (hardening).** OCPP 1.6J (with the Security Whitepaper
 > extensions), OCPP 2.0.1 and OCPP 2.1 are complete at the message level:
 > every action is typed, validated against the OCA schemas, and dispatchable
