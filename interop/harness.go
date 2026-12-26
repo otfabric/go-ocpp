@@ -311,6 +311,10 @@ var knownIssues = map[string]string{
 
 const mobilityhouse21NoAnswer = "https://github.com/mobilityhouse/ocpp/blob/91f4f89140a2198dc5a300cfea88d947ac91ae28/ocpp/charge_point.py#L161-L193"
 
+// maxMessageSize is the message limit of the go-ocpp peers of the suite: the
+// full fixtures have messages over the default of 64 KiB.
+const maxMessageSize = 1 << 20
+
 var seq atomic.Int64
 
 func docker(args ...string) (stdout, stderr string, err error) {
@@ -454,7 +458,13 @@ func (c *container) call(t testing.TB, station, action string, payload json.RawM
 	if station != "" {
 		args = append(args, "--station", station)
 	}
-	args = append(args, action, "--payload", string(payload), "--timeout-ms", "10000")
+	// Without the indentation of the fixture file: an argument has at most
+	// 128 KiB on Linux.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, payload); err != nil {
+		t.Fatalf("call %s on %s: the payload is not JSON: %v", action, c.name, err)
+	}
+	args = append(args, action, "--payload", compact.String(), "--timeout-ms", "10000")
 	stdout, stderr, err := docker(args...)
 	r := &result{}
 	var exitErr *exec.ExitError
