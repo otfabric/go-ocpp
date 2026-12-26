@@ -19,7 +19,8 @@ import (
 
 func newStation(t *testing.T, v ocpp.Version, url string, opts ...client.Option) *client.Client {
 	t.Helper()
-	c, err := client.New(url, append([]client.Option{client.WithInsecureTransport(), client.WithVersions(v)}, opts...)...)
+	c, err := client.New(url, append([]client.Option{client.WithInsecureTransport(), client.WithVersions(v),
+		client.WithMaxMessageSize(maxMessageSize)}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

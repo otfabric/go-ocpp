@@ -21,7 +21,7 @@ import (
 // reach it through the Docker host gateway, and returns it with its port.
 func newCSMS(t *testing.T, opts ...server.Option) (*server.Server, int) {
 	t.Helper()
-	srv, err := server.New(opts...)
+	srv, err := server.New(append([]server.Option{server.WithMaxMessageSize(maxMessageSize)}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
